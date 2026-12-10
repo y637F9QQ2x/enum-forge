@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+import pytest
+
+from enum_forge.core.extract import (
+    Collection,
+    aliases_of,
+    collect_observations,
+    constant_of,
+    copy_edges,
+    enclosing_switch,
+    line_candidates,
+    rank_candidates,
+    sites,
+    strip_casts,
+    var_of,
+    variables_in,
+    walk,
+)
+from enum_forge.core.model import (
+    KIND_ASSIGN,
+    KIND_BIT_CLEAR,
+    KIND_BIT_SET,
+    KIND_BIT_TEST,
+    KIND_CASE,
+    KIND_EQUAL,
+    ILExpr,
+    Observation,
+    VarRef,
+)
+from il import (
+    X,
+    Y,
+    Z,
+    and_,
+    assign,
+    binary,
+    block,
+    case,
+    cast,
+    cmp_e,
+    cmp_ne,
+    const,
+    if_,
+    or_,
+    phi,
+    ref,
+    switch,
+    var,
+    var_init,
+)
+
+
+def observed(root, target=X, **kw):
+    return [(o.value, o.kind) for o in collect_observations(root, target, **kw).observations]
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def test_strip_casts_and_leaf_readers():
+    wrapped = cast("ZX", cast("SX", cast("LOW_PART", var())))
+    assert strip_casts(wrapped).op == "VAR"
+    assert var_of(wrapped) == ref()
+    assert constant_of(cast("ZX", const(7))) == 7
+    assert constant_of(const(0x401000, op="CONST_PTR")) == 0x401000
+    assert constant_of(var()) is None and var_of(const(1)) is None
+    assert strip_casts(None) is None and var_of(None) is None and constant_of(None) is None
+    assert strip_casts(ILExpr("ZX")) is None  # a cast without an operand
+
+
+def test_cast_chains_are_bounded():
+    node = var()
+    for _ in range(40):
+        node = cast("ZX", node)
+    assert strip_casts(node).op == "ZX"  # gave up after the bound; never loops forever
+
+
+def test_walk_orders_and_inherits_addresses():
+    root = block(if_(cmp_e(var(), const(1)), true=block(assign(var(), const(2)))), address=0x1000)
+    seen = [(node.op, address) for node, address in walk(root)]
+    assert seen[0] == ("BLOCK", 0x1000)
+    assert [op for op, _ in seen] == ["BLOCK", "IF", "CMP_E", "VAR", "CONST", "BLOCK", "ASSIGN", "VAR", "CONST"]
+    assert all(address == 0x1000 for _, address in seen)
+    shallow = [node.op for node, _ in walk(if_(cmp_e(var(), const(1)), true=block(assign(var(), const(2)))), shallow=True)]
+    assert shallow == ["IF", "CMP_E", "VAR", "CONST"]
+
+
+# -------------------------------------------------------------------- sites
+
+
+def test_switch_cases():
+    root = switch(var(size=2), case(0, 1), case(5, address=0x2000), ILExpr("NOP"), address=0x1000)
+    found = collect_observations(root, X).observations
+    assert [(o.value, o.kind, o.size) for o in found] == [(0, KIND_CASE, 4), (1, KIND_CASE, 4), (5, KIND_CASE, 4)]
+    assert [o.address for o in found] == [0x1000, 0x1000, 0x2000]
+    sized = switch(var(size=2), ILExpr("CASE", (("values", ILExpr("CONST", constant=3)),)))
+    assert collect_observations(sized, X).observations[0].size == 2  # unsized constant: the condition's size
+
+
+def test_switch_on_something_else_or_odd_case_values_is_ignored():
+    assert observed(switch(binary("ADD", var(), const(1)), case(1))) == []
+    odd = switch(var(), ILExpr("CASE", (("values", var()),)))
+    assert observed(odd) == []
+
+
+def test_equality_comparisons_either_way_round():
+    root = block(cmp_e(var(), const(3)), cmp_ne(const(-1), cast("SX", var())), cmp_e(var(), var(Y)))
+    assert observed(root) == [(3, KIND_EQUAL), (-1, KIND_EQUAL)]
+
+
+def test_masked_comparisons_name_patterns_inside_the_mask():
+    field = cmp_e(and_(var(), const(0xF0)), const(0x30))
+    assert sorted(observed(field)) == [(0x30, KIND_BIT_TEST), (0xF0, KIND_BIT_TEST)]
+    # (x & 4) != 0 and (x & 4) == 4 add nothing beyond the mask
+    assert observed(cmp_ne(and_(var(), const(4)), const(0))) == [(4, KIND_BIT_TEST)]
+    assert observed(cmp_e(const(4), and_(var(), const(4)))) == [(4, KIND_BIT_TEST)]
+    # a pattern outside the mask is impossible and ignored
+    assert observed(cmp_e(and_(var(), const(0xF0)), const(0x31))) == [(0xF0, KIND_BIT_TEST)]
+    # neither side has the variable
+    assert observed(cmp_e(and_(var(Y), const(4)), const(4))) == []
+    assert observed(cmp_e(binary("ADD", var(), const(1)), const(4))) == []
+
+
+def test_relational_comparisons_vote_on_signedness():
+    root = block(
+        binary("CMP_SLT", var(), const(0)),
+        binary("CMP_SGE", const(9), var()),
+        binary("CMP_ULT", var(), const(4)),
+        binary("CMP_UGT", var(Y), const(4)),
+    )
+    collection = collect_observations(root, X)
+    assert (collection.signed_votes, collection.unsigned_votes) == (2, 1)
+    assert collection.observations == ()
+
+
+@pytest.mark.parametrize(
+    "mask, size, expected",
+    [
+        (0x10, 4, (0x10, KIND_BIT_TEST)),
+        (0x30, 4, (0x30, KIND_BIT_TEST)),
+        (0xFFFFFFFB, 4, (0x4, KIND_BIT_CLEAR)),
+        (-5, 4, (0x4, KIND_BIT_CLEAR)),
+        (0xFFFF00FF, 4, (0xFF00, KIND_BIT_CLEAR)),
+        (0xF7, 1, (0x08, KIND_BIT_CLEAR)),
+        (0x7F, 1, (0x7F, KIND_BIT_TEST)),
+        (0x7FFFFFFF, 4, (0x7FFFFFFF, KIND_BIT_TEST)),
+        (0x10, 0, (0x10, KIND_BIT_TEST)),
+        (0xFFFFFFFFFFFFFFFE, 0, (0x1, KIND_BIT_CLEAR)),
+        (-2, 0, (0x1, KIND_BIT_CLEAR)),
+        (0x1FFFF, 0, (0x1FFFF, KIND_BIT_TEST)),
+    ],
+)
+def test_and_masks(mask, size, expected):
+    root = and_(var(size=size), const(mask, size=size), size=size)
+    assert observed(root) == [expected]
+
+
+@pytest.mark.parametrize("mask, size", [(0xFF, 4), (0xFFFF, 4), (0xFFFFFFFF, 4), (0xFF, 1), (0xFF, 0), (0, 4)])
+def test_truncation_and_zero_masks_are_ignored(mask, size):
+    collection = collect_observations(and_(var(size=size), const(mask, size=size), size=size), X)
+    assert collection.observations == ()
+    assert len(collection.ignored) == 1 and collection.ignored[0].value == mask
+
+
+def test_or_sets_flags():
+    assert observed(assign(var(), or_(var(), const(0x20)))) == [(0x20, KIND_BIT_SET)]
+    for value in (0, 0xFFFFFFFF, -1):
+        collection = collect_observations(or_(var(), const(value)), X)
+        assert collection.observations == () and len(collection.ignored) == 1
+    assert observed(or_(var(Y), const(4))) == []
+
+
+def test_test_bit():
+    assert observed(binary("TEST_BIT", var(), const(3))) == [(8, KIND_BIT_TEST)]
+    assert observed(binary("TEST_BIT", var(size=1), const(9))) == []
+    assert observed(binary("TEST_BIT", var(size=0), const(63))) == [(1 << 63, KIND_BIT_TEST)]
+    assert observed(binary("TEST_BIT", var(), var(Y))) == []
+    ignored = collect_observations(binary("TEST_BIT", var(size=1), const(9)), X).ignored
+    assert ignored and "out of range" in ignored[0].reason
+
+
+def test_assignments():
+    root = block(
+        assign(var(), const(4)),
+        var_init(X, cast("ZX", const(5))),
+        var_init(X, const(6), version=2),
+        assign(ILExpr("STRUCT_FIELD", (("src", var()),)), const(9)),
+        assign(var(), binary("ADD", var(), const(1))),
+    )
+    assert observed(root) == [(4, KIND_ASSIGN), (5, KIND_ASSIGN), (6, KIND_ASSIGN)]
+
+
+def test_sites_report_every_variable():
+    root = block(cmp_e(var(Y), const(1)), cmp_e(var(), const(2)))
+    assert [(site.var.identity, site.observation.value) for site in sites(root)] == [(Y, 1), (X, 2)]
+
+
+# ------------------------------------------------------------------- copies
+
+
+def test_copy_edges():
+    root = block(
+        var_init(Y, var()),
+        assign(var(Z), cast("ZX", var(Y))),
+        assign(ILExpr("DEREF"), var()),
+        phi(ref(Y, 3), ref(Y, 1), ref(X, 2)),
+        ILExpr("VAR_PHI", sources=(ref(X, 1),)),
+        var_init(Z, const(1)),
+    )
+    edges = [(dest.identity, source.identity) for dest, source in copy_edges(root)]
+    assert edges == [(Y, X), (Z, Y), (Y, Y), (Y, X)]
+
+
+def test_non_ssa_copies_are_followed_by_variable():
+    root = block(var_init(Y, var()), switch(var(Y), case(1, 2)), cmp_e(var(Z), const(9)))
+    collection = collect_observations(root, X)
+    assert [(o.value, o.kind) for o in collection.observations] == [(1, KIND_CASE), (2, KIND_CASE)]
+    assert collection.copies == frozenset({Y})
+    assert observed(root, follow_copies=False) == []
+
+
+def test_ssa_copies_are_followed_by_version_only():
+    root = block(
+        var_init(Y, var(X, 0), version=1),
+        switch(var(Y, 1), case(1, 2)),
+        var_init(Y, const(7), version=2),
+        cmp_e(var(Y, 2), const(99)),
+        phi(ref(Z, 3), ref(Y, 1), ref(Z, 1)),
+        cmp_e(var(Z, 3), const(5)),
+    )
+    values = observed(root)
+    assert (99, KIND_EQUAL) not in values and (7, KIND_ASSIGN) not in values
+    assert values == [(1, KIND_CASE), (2, KIND_CASE), (5, KIND_EQUAL)]
+
+
+def test_aliases_of_is_bounded():
+    chain = [var_init((1, 0, 100 + n), var((1, 0, 99 + n))) for n in range(1, 20)]
+    root = block(var_init((1, 0, 100), var(X)), *chain)
+    found, truncated = aliases_of(root, X, limit=5)
+    assert truncated and len(found) == 5
+    found, truncated = aliases_of(root, X)
+    assert not truncated and len(found) == 21
+    assert aliases_of(root, X, follow_copies=False) == (frozenset({ref(X)}), False)
+    with pytest.raises(ValueError):
+        aliases_of(root, (1, 2))
+
+
+def test_variables_in():
+    root = block(cmp_e(var(Y, 1), const(1)), phi(ref(Z, 2), ref(X, 1)), if_(var(), true=assign(var(Z), const(1))))
+    assert variables_in(root) == (ref(Y, 1), ref(Z, 2), ref(X, 1), ref(X), ref(Z))
+    assert variables_in(root, shallow=True) == ()  # a block's statements are nested
+    line = if_(cmp_e(var(Y, 1), const(1)), true=assign(var(Z), const(1)))
+    assert variables_in(line, shallow=True) == (ref(Y, 1),)
+
+
+# --------------------------------------------------------------- collection
+
+
+def test_collect_observations_details():
+    root = block(and_(var(), const(0xFF)), cmp_e(var(), const(1)), cmp_e(var(), const(2)))
+    collection = collect_observations(root, X)
+    assert isinstance(collection, Collection)
+    assert collection.kind_counts() == ((KIND_EQUAL, 2),)
+    assert len(collection.ignored) == 1 and not collection.truncated
+    limited = collect_observations(root, X, max_observations=1)
+    assert limited.truncated and len(limited.observations) == 1
+    assert collect_observations(None, X) == Collection(X, (), frozenset())
+    with pytest.raises(ValueError):
+        collect_observations(root, "x")
+
+
+def test_collect_observations_ignored_list_is_bounded():
+    root = block(*[and_(var(), const(0xFF)) for _ in range(5)], cmp_e(var(), const(1)))
+    collection = collect_observations(root, X, max_observations=3)
+    assert len(collection.ignored) == 3 and len(collection.observations) == 1
+
+
+def test_rank_candidates():
+    root = block(
+        switch(var(Y), case(1, 2, 3)),
+        cmp_e(var(), const(1)),
+        assign(var(), const(9)),
+        assign(var(), const(10)),
+        assign(var(Z), const(0)),
+        assign(var(Z), const(1)),
+        binary("CMP_SLT", var(Z), const(5)),
+    )
+    ranked = rank_candidates(root)
+    assert [candidate.identity for candidate in ranked] == [Y, X, Z]
+    assert ranked[0].values == 3 and ranked[0].observations == 3 and ranked[0].kinds == ((KIND_CASE, 3),)
+    assert ranked[1].values == 1 and ranked[1].observations == 3
+    assert ranked[2].values == 0
+    assert rank_candidates(None) == ()
+
+
+def test_enclosing_switch():
+    target = case(2, index=41)
+    inner = switch(var(Y), case(7, index=50))
+    root = block(switch(var(), case(1, index=40), target, default=inner))
+    assert enclosing_switch(root, target).first("condition").var == ref(X)
+    lookalike = case(2, index=41)
+    assert enclosing_switch(root, lookalike).first("condition").var == ref(X)
+    assert enclosing_switch(root, case(7, index=50)).first("condition").var == ref(Y)
+    assert enclosing_switch(root, case(9)) is None
+    assert enclosing_switch(None, target) is None
+
+
+def test_line_candidates():
+    switch_line = switch(var(Y), case(1, body=block(cmp_e(var(), const(1)))))
+    assert line_candidates(switch_line) == (Y,)
+    target = case(1, index=7)
+    root = block(switch(var(Z), target))
+    assert line_candidates(target, root) == (Z,)
+    assert line_candidates(target) == ()
+    condition = if_(ILExpr("AND_LOGICAL", (("a", cmp_e(var(), const(1))), ("b", cmp_e(var(Y), const(2))), ("c", cmp_e(var(), const(3))))))
+    assert line_candidates(condition) == (X, Y)
+    call = ILExpr("CALL", (("params", var(Z)), ("params", var()), ("params", var(Z))))
+    assert line_candidates(call) == (Z, X)
+
+
+def test_observations_are_plain_values():
+    found = collect_observations(cmp_e(var(), const(1)), X).observations
+    assert found == (Observation(1, KIND_EQUAL, 4, None),)
+    assert VarRef(X) == ref()
+
+
+# ------------------------------------------- comparisons through truncations
+
+
+@pytest.mark.parametrize(
+    "mask, size, constant, expected",
+    [
+        (0xFF, 4, 0x41, (0x41, KIND_EQUAL)),  # (x & 0xff) == 'A' is x.b == 'A'
+        (0xFFFF, 4, 5, (5, KIND_EQUAL)),  # HRESULT_CODE(hr) == ERROR_ACCESS_DENIED
+        (0xFFFFFFFF, 4, 7, (7, KIND_EQUAL)),
+        (0xFFFFFFFF, 0, 7, (7, KIND_EQUAL)),
+        (0xFF, 1, 0xFF, (0xFF, KIND_EQUAL)),  # the whole operand
+        (0xFF, 4, 0, (0, KIND_EQUAL)),
+        (0xFF, 4, 0xFF, (0xFF, KIND_EQUAL)),
+    ],
+)
+def test_comparisons_through_a_truncation_mask_are_discrete_values(mask, size, constant, expected):
+    root = cmp_e(and_(var(size=size), const(mask, size=size), size=size), const(constant, size=size))
+    collection = collect_observations(root, X)
+    assert [(o.value, o.kind) for o in collection.observations] == [expected]
+    assert [item.value for item in collection.ignored] == [mask]  # the AND itself is still a truncation
+
+
+def test_a_truncated_value_that_cannot_match_is_ignored():
+    assert observed(cmp_e(and_(var(), const(0xFF)), const(0x100))) == []
+
+
+def test_truncated_comparisons_classify_like_low_part_comparisons():
+    """``(x & 0xff) == 1, 2, 3`` was read as bit tests (flags); it is the same as ``x.b == 1, 2, 3``."""
+    from enum_forge.core.forge import ForgeOptions, plan_enum
+
+    masked = block(*[cmp_e(and_(var(), const(0xFF)), const(value)) for value in (1, 2, 3)])
+    low = block(*[cmp_e(cast("LOW_PART", var(), size=1), const(value, size=1)) for value in (1, 2, 3)])
+    plans = [plan_enum(collect_observations(root, X).observations, ForgeOptions(var_name="x", var_width=4)) for root in (masked, low)]
+    assert [plan.kind for plan in plans] == ["sequential", "sequential"]
+    assert [m.name for m in plans[0].members] == [m.name for m in plans[1].members] == ["X_0x1", "X_0x2", "X_0x3"]
+
+
+def test_field_masks_still_name_patterns():
+    assert sorted(observed(cmp_e(and_(var(), const(0x30)), const(0x10)))) == [(0x10, KIND_BIT_TEST), (0x30, KIND_BIT_TEST)]
+
+
+# ------------------------------------------------------------- input types
+
+
+def test_entry_points_reject_what_is_not_a_tree():
+    for call in (
+        lambda: list(walk("tree")),
+        lambda: list(sites(3)),
+        lambda: collect_observations([], X),
+        lambda: rank_candidates("x"),
+        lambda: line_candidates(None),
+        lambda: enclosing_switch(block(), "case"),
+        lambda: enclosing_switch(object(), case(1)),
+    ):
+        with pytest.raises(TypeError):
+            call()
+    assert strip_casts("junk") is None and var_of(42) is None and constant_of(object()) is None
+    for bad in (-1, 1.5, True):
+        with pytest.raises(ValueError):
+            collect_observations(None, X, max_observations=bad)

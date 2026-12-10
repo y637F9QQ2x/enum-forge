@@ -1,0 +1,728 @@
+"""Bridge between Binary Ninja objects and the pure-Python core.
+
+Everything that touches the Binary Ninja API lives here:
+
+* reading High Level IL (normally its SSA form) into the core's
+  :class:`~.core.model.ILExpr` trees (:func:`describe_hlil`, :func:`function_tree`);
+* finding the variable to work on: the one under the cursor, the ones a line is about
+  (:func:`line_target`) or the function's variables ranked by evidence
+  (:func:`function_target`);
+* reading the variable's type and the enumerations of the file
+  (:func:`variable_info`, :func:`view_types`);
+* applying a :class:`~.core.forge.Decision`: defining (or extending) the enumeration
+  and retyping the variable in one undo step (:func:`apply_decision`).
+
+Prompts are passed in as callbacks, so the module runs against the fake API in
+``tests/``.  Every read of a Binary Ninja object is guarded: an object that does not
+behave as expected is skipped rather than allowed to break the command.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass, field
+from itertools import islice
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import binaryninja as bn
+
+from .core.errors import EnumForgeError
+from .core.extract import Candidate, Collection, collect_observations, line_candidates, rank_candidates
+from .core.forge import (
+    AUTO,
+    MODE_APPEND,
+    Decision,
+    ForgeOptions,
+    Proposal,
+    decision_from_text,
+    propose,
+    summarize_ignored,
+)
+from .core.iltree import BuiltTree, NodeInfo, TreeLimits, build_tree
+from .core.merge import ExistingEnum
+from .core.model import MAX_NAME_LENGTH, VarIdentity, VarRef, describe_kinds, is_identity, is_int, is_value
+from .core.naming import is_auto_name
+
+__all__ = [
+    "LOGGER_NAME",
+    "MAX_CHOICES",
+    "ActionError",
+    "ApplyResult",
+    "Cancelled",
+    "ForgeSession",
+    "VariableInfo",
+    "ViewTypes",
+    "apply_decision",
+    "build_il_tree",
+    "describe_hlil",
+    "existing_enum",
+    "find_variable",
+    "function_name",
+    "function_target",
+    "function_tree",
+    "function_variables",
+    "hlil_available",
+    "hlil_of",
+    "line_target",
+    "register_names",
+    "start_session",
+    "undo_group",
+    "var_identity",
+    "var_ref",
+    "variable_info",
+    "variable_name",
+    "view_types",
+]
+
+LOGGER_NAME = "Enum Forge"
+MAX_OPERANDS = 64
+"""Most operands read from one IL object."""
+MAX_LIST_OPERAND = 8192
+"""Most elements read from one list operand (the cases of a switch, the statements of a block)."""
+MAX_VARIABLES = 65_536
+MAX_TYPES = 100_000
+"""Most types of a file read when looking for enumerations and taken names."""
+MAX_ENUM_MEMBERS = 65_536
+MAX_REGISTERS = 4096
+MAX_CHOICES = 256
+"""Most variables offered in a list."""
+TREE_LIMITS = TreeLimits()
+_U64 = (1 << 64) - 1
+
+Chooser = Callable[[str, Sequence[str]], Optional[int]]
+"""``choose(prompt, labels)`` returns the index of the picked label, or None."""
+
+
+class ActionError(EnumForgeError):
+    """The command cannot be carried out here; the message says why."""
+
+
+class Cancelled(Exception):
+    """The user dismissed a prompt."""
+
+
+def log_info(text: str) -> None:
+    bn.log_info(text, LOGGER_NAME)
+
+
+def log_warn(text: str) -> None:
+    bn.log_warn(text, LOGGER_NAME)
+
+
+def log_error(text: str) -> None:
+    bn.log_error(text, LOGGER_NAME)
+
+
+def _safe(func: Callable[[], Any], default: Any = None) -> Any:
+    try:
+        return func()
+    except Exception:
+        return default
+
+
+def _enum_name(value: Any) -> str:
+    """The member name of a Binary Ninja enum value (``""`` for anything else)."""
+    name = getattr(value, "name", None)
+    return name if isinstance(name, str) else ""
+
+
+def _text(value: Any, limit: int = MAX_NAME_LENGTH) -> str:
+    """``str(value)``, or ``""`` when it fails or is longer than ``limit`` (names are never cut)."""
+    text = _safe(lambda: str(value), "") if value is not None else ""
+    return text if isinstance(text, str) and len(text) <= limit else ""
+
+
+def _display(value: Any, limit: int) -> str:
+    """``str(value)`` for messages and lists, shortened with ``...`` beyond ``limit`` characters."""
+    text = _safe(lambda: str(value), "") if value is not None else ""
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# ------------------------------------------------------------- IL conversion
+
+
+def _is_il(value: Any) -> bool:
+    cls = type(value)
+    return hasattr(cls, "operation") and hasattr(cls, "detailed_operands")
+
+
+def var_identity(var: Any) -> Optional[VarIdentity]:
+    """``(source type, index, storage)`` of a ``Variable`` or ``CoreVariable``, or None."""
+    if var is None:
+        return None
+    try:
+        identity = (int(var.source_type), int(var.index), int(var.storage))
+    except Exception:
+        return None
+    return identity if is_identity(identity) else None
+
+
+def var_ref(value: Any) -> Optional[VarRef]:
+    """A :class:`~.core.model.VarRef` for a ``Variable`` or an ``SSAVariable``, or None."""
+    version = _safe(lambda: value.version)
+    inner = _safe(lambda: value.var)
+    if is_int(version) and inner is not None:
+        identity = var_identity(inner)
+        return VarRef(identity, version) if identity is not None and 0 <= version <= _U64 else None
+    identity = var_identity(value)
+    return VarRef(identity) if identity is not None else None
+
+
+def describe_hlil(obj: Any) -> Optional[NodeInfo]:
+    """Describe one High Level IL instruction for :func:`~.core.iltree.build_tree`.
+
+    The operands come from ``detailed_operands``: sub-expressions (and lists of them)
+    become children under their operand name, the ``var``/``dest`` variable of a
+    variable read or initialisation becomes ``var``, the inputs of a phi function
+    become ``sources`` and the ``constant`` of a constant becomes ``constant``.
+    """
+    if not _is_il(obj):
+        return None
+    operation = _enum_name(_safe(lambda: obj.operation))
+    if not operation.startswith("HLIL_"):
+        return None
+    op = operation[5:]
+    children: List[Tuple[str, Any]] = []
+    sources: List[VarRef] = []
+    var: Optional[VarRef] = None
+    constant: Optional[int] = None
+    operands = _safe(lambda: list(islice(obj.detailed_operands, MAX_OPERANDS)), []) or []
+    for entry in operands:
+        if not isinstance(entry, (tuple, list)) or len(entry) < 2 or not isinstance(entry[0], str):
+            continue
+        role, value = entry[0], entry[1]
+        if _is_il(value):
+            children.append((role, value))
+        elif isinstance(value, (list, tuple)):
+            for item in value[:MAX_LIST_OPERAND]:
+                if _is_il(item):
+                    children.append((role, item))
+                elif op == "VAR_PHI" and role == "src":
+                    ref = var_ref(item)
+                    if ref is not None:
+                        sources.append(ref)
+        elif is_int(value):
+            if role == "constant" and is_value(value):
+                constant = value
+        elif var is None and role in ("var", "dest"):
+            var = var_ref(value)
+    return NodeInfo(
+        op,
+        tuple(children),
+        _safe(lambda: obj.size, 0),
+        _safe(lambda: obj.address),
+        var,
+        constant,
+        tuple(sources),
+        _safe(lambda: obj.expr_index),
+    )
+
+
+def build_il_tree(root: Any, limits: TreeLimits = TREE_LIMITS) -> BuiltTree:
+    """The core tree of an HLIL instruction (and everything below it)."""
+    return build_tree(root, describe_hlil, limits)
+
+
+def function_name(func: Any) -> str:
+    """The function's name for messages and derived names: the demangled short name when there is one.
+
+    ``Function.name`` is the symbol's raw name, which is mangled in C++ binaries
+    (``?HrToNtStatus@details@wil@@YAJJ@Z``); the symbol's short name is what the UI shows
+    (``wil::details::HrToNtStatus``).
+    """
+    for read in (lambda: func.symbol.short_name, lambda: func.name):
+        name = _text(_safe(read), 512)
+        if name:
+            return name
+    start = _safe(lambda: func.start)
+    return f"sub_{start:x}" if is_int(start) and start >= 0 else "the function"
+
+
+def hlil_available(func: Any) -> bool:
+    return _safe(lambda: func.hlil_if_available) is not None
+
+
+def hlil_of(func: Any, *, generate: bool = True) -> Any:
+    """The function's High Level IL; generated when needed (and ``generate``), else None."""
+    hlil = _safe(lambda: func.hlil_if_available)
+    if hlil is None and generate:
+        hlil = _safe(lambda: func.hlil)
+    return hlil
+
+
+def function_tree(func: Any, hlil: Any = None) -> BuiltTree:
+    """The core tree of a whole function: its HLIL SSA form, or its HLIL when SSA is unavailable."""
+    hlil = hlil if hlil is not None else hlil_of(func)
+    if hlil is None:
+        raise ActionError(f"the High Level IL of {function_name(func)} is not available")
+    for form in (_safe(lambda: hlil.ssa_form), hlil):
+        root = _safe(lambda: form.root) if form is not None else None
+        if root is None:
+            continue
+        tree = build_il_tree(root)
+        if tree.root is not None:
+            return tree
+    raise ActionError(f"the High Level IL of {function_name(func)} cannot be read")
+
+
+# --------------------------------------------------------------- variables
+
+
+def variable_name(var: Any) -> str:
+    """The variable's name for messages (shortened when very long); never used to rename it."""
+    return _display(_safe(lambda: var.name), 256) or "the variable"
+
+
+def function_variables(func: Any) -> List[Any]:
+    """The function's variables and parameters, each once."""
+    found: List[Any] = []
+    seen = set()
+    candidates = _safe(lambda: list(islice(func.vars, MAX_VARIABLES)), [])
+    candidates += _safe(lambda: list(islice(func.parameter_vars, MAX_VARIABLES)), [])
+    for var in candidates:
+        identity = var_identity(var)
+        if identity is None or identity in seen:
+            continue
+        seen.add(identity)
+        found.append(var)
+    return found
+
+
+def find_variable(func: Any, identity: Optional[VarIdentity]) -> Any:
+    """The function's variable with ``identity``, or None."""
+    if identity is None:
+        return None
+    for var in function_variables(func):
+        if var_identity(var) == identity:
+            return var
+    return None
+
+
+def register_names(func: Any) -> frozenset:
+    """The register names of the function's architecture (to recognise automatic variable names)."""
+    regs = _safe(lambda: func.arch.regs)
+    names = _safe(lambda: list(islice(regs, MAX_REGISTERS)), []) if regs is not None else []
+    return frozenset(name for name in names or [] if isinstance(name, str))
+
+
+def _type_class(type_obj: Any) -> str:
+    return _enum_name(_safe(lambda: type_obj.type_class))
+
+
+def _resolve_named(bv: Any, type_obj: Any) -> Any:
+    """The type a named type reference points to (or the type itself)."""
+    for _ in range(16):
+        if _type_class(type_obj) != "NamedTypeReferenceClass":
+            return type_obj
+        target = _safe(lambda: type_obj.target(bv))
+        if target is None:
+            target = _safe(lambda: bv.get_type_by_name(type_obj.name))
+        if target is None:
+            return None
+        type_obj = target
+    return None
+
+
+def _signedness(type_obj: Any) -> Optional[bool]:
+    if _type_class(type_obj) not in ("IntegerTypeClass", "EnumerationTypeClass"):
+        return None
+    signed = _safe(lambda: type_obj.signed)
+    if signed is None:
+        return None
+    try:
+        value = getattr(signed, "value", signed)  # BoolWithConfidence, or a plain bool
+    except Exception:
+        return None
+    return bool(value) if isinstance(value, (bool, int)) else None
+
+
+@dataclass(frozen=True)
+class VariableInfo:
+    """What the core needs to know about the variable."""
+
+    var: Any
+    name: str
+    identity: VarIdentity
+    width: int
+    """Bytes; 0 when the variable has no type yet."""
+    signed: Optional[bool]
+    type_text: str
+    enum_name: str
+    """The name of the enumeration the variable already has, or ``""``.
+
+    For a variable typed with a typedef of an enumeration (``FILE_INFORMATION_CLASS``
+    for ``enum _FILE_INFORMATION_CLASS``) this is the enumeration itself, so new values
+    are added to it and the variable keeps its typedef.
+    """
+    auto_named: bool
+
+
+def _registered_name(type_obj: Any) -> str:
+    """The name a type is registered under in the view, or ``""``."""
+    registered = _safe(lambda: type_obj.registered_name)
+    return _text(_safe(lambda: registered.name)) if registered is not None else ""
+
+
+def variable_info(bv: Any, func: Any, var: Any) -> VariableInfo:
+    identity = var_identity(var)
+    if identity is None:
+        raise ActionError("the variable cannot be identified")
+    name = variable_name(var)
+    type_obj = _safe(lambda: var.type)
+    width = _safe(lambda: int(type_obj.width), 0) if type_obj is not None else 0
+    resolved = type_obj
+    enum_name = ""
+    kind = _type_class(type_obj)
+    if kind == "NamedTypeReferenceClass":
+        resolved = _resolve_named(bv, type_obj)
+        if _type_class(resolved) == "EnumerationTypeClass":
+            enum_name = _registered_name(resolved) or _text(_safe(lambda: type_obj.name))
+            width = width or _safe(lambda: int(resolved.width), 0)
+    elif kind == "EnumerationTypeClass":
+        enum_name = _registered_name(type_obj)
+    return VariableInfo(
+        var,
+        name,
+        identity,
+        width if is_int(width) and width >= 0 else 0,
+        _signedness(resolved),
+        _display(type_obj, 128) or "no type",
+        enum_name,
+        is_auto_name(name, register_names(func)),
+    )
+
+
+# ------------------------------------------------------------ view's types
+
+
+def existing_enum(name: str, type_obj: Any) -> Optional[ExistingEnum]:
+    """An :class:`~.core.merge.ExistingEnum` for a Binary Ninja enumeration type, or None."""
+    if _type_class(type_obj) != "EnumerationTypeClass":
+        return None
+    width = _safe(lambda: int(type_obj.width), 0)
+    if width not in (1, 2, 4, 8):
+        return None
+    signed = bool(_signedness(type_obj))
+    raw = _safe(lambda: list(islice(type_obj.members, MAX_ENUM_MEMBERS)))
+    if raw is None:
+        return None  # members that cannot be read: not an enumeration values can be merged into
+    members: List[Tuple[str, Optional[int]]] = []
+    for member in raw:
+        member_name = _text(_safe(lambda: member.name))
+        value = _safe(lambda: member.value)
+        if not member_name or any(ch in member_name for ch in "\x00\r\n"):
+            continue
+        members.append((member_name, value if is_value(value) else None))
+    try:
+        return ExistingEnum(name, width, signed, tuple(members))
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class ViewTypes:
+    """The file's enumerations (for merging) and the names already in use."""
+
+    enums: Mapping[str, ExistingEnum]
+    other_types: frozenset
+    """Names of types that are not (usable) enumerations."""
+    member_names: frozenset
+    """Names of the members of every enumeration."""
+    truncated: bool = False
+    qualified: Mapping[str, Any] = field(default_factory=dict)
+    """The ``QualifiedName`` Binary Ninja keys each enumeration by, for its text name.
+
+    ``str()`` joins the components of a qualified name (``Foo::Color``), but a ``str``
+    handed back to the API becomes a one-component name that matches nothing, so the
+    original object is kept for looking the type up, redefining it and referring to it.
+    """
+
+    def type_name(self, name: str) -> Any:
+        """What to hand Binary Ninja for the type called ``name``: its original qualified name when known."""
+        return self.qualified.get(name, name)
+
+
+def view_types(bv: Any, limit: int = MAX_TYPES) -> ViewTypes:
+    enums: Dict[str, ExistingEnum] = {}
+    qualified: Dict[str, Any] = {}
+    others = set()
+    members = set()
+    items = _safe(lambda: iter(bv.types.items()))
+    count = 0
+    truncated = False
+    if items is not None:
+        while True:
+            try:
+                qualified_name, type_obj = next(items)
+            except StopIteration:
+                break
+            except Exception:
+                truncated = True
+                break
+            count += 1
+            if count > limit:
+                truncated = True
+                break
+            name = _text(qualified_name)
+            if not name:
+                continue
+            found = existing_enum(name, type_obj)
+            if found is None:
+                others.add(name)
+            else:
+                enums[name] = found
+                qualified[name] = qualified_name
+                members.update(found.names)
+    return ViewTypes(enums, frozenset(others), frozenset(members), truncated, qualified)
+
+
+# ----------------------------------------------------------------- targets
+
+
+def _instruction_function(instr: Any) -> Any:
+    return _safe(lambda: instr.function.source_function)
+
+
+def _candidate_label(var: Any, candidate: Optional[Candidate]) -> str:
+    name = variable_name(var)
+    type_text = _display(_safe(lambda: var.type), 64)
+    head = f"{name} ({type_text})" if type_text else name
+    if candidate is None:
+        return head
+    values = f"{candidate.values} value{'s' if candidate.values != 1 else ''}"
+    return f"{head}: {values}; {describe_kinds(candidate.kinds)}"
+
+
+def _pick(variables: Sequence[Any], labels: Sequence[str], choose: Chooser, prompt: str) -> Any:
+    index = choose(prompt, list(labels))
+    if index is None:
+        raise Cancelled()
+    if not is_int(index) or not 0 <= index < len(variables):
+        raise ActionError("the choice is out of range")
+    return variables[index]
+
+
+def line_target(instr: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[Any, Any, BuiltTree]:
+    """``(function, variable, function tree)`` for the HLIL line ``instr``.
+
+    The variable under the cursor wins when the UI reports one of this function's
+    variables; otherwise the variables the line is about (see
+    :func:`~.core.extract.line_candidates`) are used, with a prompt when there are
+    several.
+    """
+    func = _instruction_function(instr)
+    if func is None:
+        raise ActionError("the line does not belong to a function")
+    variables = function_variables(func)
+    by_identity = {var_identity(var): var for var in variables}
+    tree = function_tree(func)
+    cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
+    if cursor is not None:
+        return func, cursor, tree
+    line = build_il_tree(instr)
+    if line.root is None:
+        raise ActionError("the line cannot be read")
+    context = None
+    if line.root.op == "CASE":
+        same_form = _safe(lambda: instr.function.root)
+        context = build_il_tree(same_form).root if same_form is not None else None
+    identities = line_candidates(line.root, context)
+    found = [by_identity[identity] for identity in identities if identity in by_identity]
+    if not found:
+        where = _safe(lambda: instr.address)
+        at = f" at {where:#x}" if is_int(where) else ""
+        raise ActionError(f"no variable is used on the line{at}")
+    if len(found) == 1:
+        return func, found[0], tree
+    ranks = {candidate.identity: candidate for candidate in rank_candidates(tree.root)}
+    found = found[:MAX_CHOICES]
+    labels = [_candidate_label(var, ranks.get(var_identity(var))) for var in found]
+    return func, _pick(found, labels, choose, "Forge an enumeration from which variable on this line?"), tree
+
+
+def function_target(func: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[Any, BuiltTree]:
+    """``(variable, function tree)``: the variable under the cursor, or one picked from the ranked candidates."""
+    tree = function_tree(func)
+    variables = function_variables(func)
+    by_identity = {var_identity(var): var for var in variables}
+    cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
+    if cursor is not None:
+        return cursor, tree
+    candidates = [candidate for candidate in rank_candidates(tree.root) if candidate.identity in by_identity]
+    if not candidates:
+        raise ActionError(
+            f"no variable of {function_name(func)} is switched on, compared with, bit-tested against or assigned "
+            "a constant"
+        )
+    candidates = candidates[:MAX_CHOICES]
+    found = [by_identity[candidate.identity] for candidate in candidates]
+    labels = [_candidate_label(var, candidate) for var, candidate in zip(found, candidates)]
+    return _pick(found, labels, choose, f"Forge an enumeration from which variable of {function_name(func)}?"), tree
+
+
+# ----------------------------------------------------------------- session
+
+
+@dataclass
+class ForgeSession:
+    """Everything one Forge Enum command works with."""
+
+    bv: Any
+    func: Any
+    info: VariableInfo
+    collection: Collection
+    types: ViewTypes
+    function: str
+    tree_truncated: bool = False
+
+    def header(self) -> str:
+        return f"Forged by Enum Forge from {self.info.name} in {self.function}"
+
+    def default_enum_name(self) -> str:
+        """The enumeration the variable already has (so new values are merged into it), else ``""``."""
+        return self.info.enum_name if self.info.enum_name in self.types.enums else ""
+
+    def options(
+        self, *, enum_name: str = "", prefix: str = "", kind: str = AUTO, include_assignments: bool = True
+    ) -> ForgeOptions:
+        return ForgeOptions(
+            var_name=self.info.name,
+            function_name=self.function,
+            var_width=min(self.info.width, 1 << 16),
+            var_signed=self.info.signed,
+            auto_named=self.info.auto_named,
+            prefix=prefix,
+            enum_name=enum_name,
+            kind=kind,
+            include_assignments=include_assignments,
+            taken_member_names=self.types.member_names,
+            taken_type_names=self.types.other_types | frozenset(self.types.enums),
+            signed_votes=self.collection.signed_votes,
+            unsigned_votes=self.collection.unsigned_votes,
+        )
+
+    def propose(
+        self, *, enum_name: str = "", prefix: str = "", kind: str = AUTO, include_assignments: bool = True
+    ) -> Proposal:
+        options = self.options(enum_name=enum_name, prefix=prefix, kind=kind, include_assignments=include_assignments)
+        return propose(self.collection.observations, options, enums=self.types.enums, other_types=self.types.other_types)
+
+    def decision_from_text(self, text: str, *, fallback_name: str, width: int, signed: bool, retype: bool) -> Decision:
+        return decision_from_text(
+            text,
+            fallback_name=fallback_name,
+            width=width,
+            signed=signed,
+            enums=self.types.enums,
+            other_types=self.types.other_types,
+            var_width=self.info.width,
+            retype=retype,
+        )
+
+    def context_notes(self) -> Tuple[str, ...]:
+        """Lines about the evidence itself: copies followed, ignored constants, truncation."""
+        notes: List[str] = []
+        if self.collection.copies:
+            count = len(self.collection.copies)
+            notes.append(f"Copies followed: {count} other variable{'s' if count != 1 else ''}.")
+        for reason in summarize_ignored(self.collection.ignored):
+            notes.append(f"Ignored: {reason}.")
+        if self.tree_truncated or self.collection.truncated:
+            notes.append("Note: the function is very large; only part of it was read.")
+        if self.types.truncated:
+            notes.append("Note: the file has very many types; only some were checked for name clashes.")
+        return tuple(notes)
+
+
+def start_session(bv: Any, func: Any, var: Any, tree: BuiltTree, *, follow_copies: bool = True) -> ForgeSession:
+    """Collect the evidence for ``var`` from ``tree`` and read the file's types."""
+    info = variable_info(bv, func, var)
+    name = function_name(func)
+    collection = collect_observations(tree.root, info.identity, follow_copies=follow_copies)
+    if not collection.observations:
+        raise ActionError(
+            f"no constant is switched on, compared with, bit-tested against or assigned to {info.name} in {name}"
+        )
+    return ForgeSession(bv, func, info, collection, view_types(bv), name, tree.truncated)
+
+
+# ------------------------------------------------------------------- apply
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    name: str
+    mode: str
+    members: int
+    added: int
+    retyped: bool
+    variable: str
+
+
+@contextlib.contextmanager
+def undo_group(bv: Any) -> Iterator[None]:
+    """One undo step for the changes made inside; changes are reverted when an exception escapes."""
+    transaction = getattr(bv, "undoable_transaction", None)
+    if callable(transaction):
+        with transaction():
+            yield
+        return
+    begin = getattr(bv, "begin_undo_actions", None)
+    if not callable(begin):
+        yield
+        return
+    state = begin()
+    try:
+        yield
+    except BaseException:
+        bv.revert_undo_actions(state)
+        raise
+    bv.commit_undo_actions(state)
+
+
+def _core_value(value: int) -> int:
+    """How a member value is handed to Binary Ninja: 64-bit two's complement for negative values."""
+    return value & _U64
+
+
+def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
+    """Define (or extend) the enumeration and retype the variable, as one undo step."""
+    bv, func, info = session.bv, session.func, session.info
+    retype = decision.retype and info.enum_name != decision.name
+    type_name = session.types.type_name(decision.name)
+    try:
+        with undo_group(bv):
+            if decision.mode == MODE_APPEND:
+                if decision.additions:
+                    current = bv.get_type_by_name(type_name)
+                    if _type_class(current) != "EnumerationTypeClass":
+                        raise ActionError(f"{decision.name} is no longer an enumeration")
+                    builder = current.mutable_copy()
+                    for name, value in decision.additions:
+                        builder.append(name, _core_value(value))
+                    bv.define_user_type(type_name, builder)
+            else:
+                members = [(name, _core_value(value)) for name, value in decision.members]
+                enumeration = bn.Type.enumeration(members=members, width=decision.width, sign=decision.signed)
+                bv.define_user_type(type_name, enumeration)
+            if retype:
+                # create_user_var sets the name too: hand back the exact current name (info.name
+                # is for display and may be shortened), so retyping never renames the variable.
+                current = _safe(lambda: info.var.name)
+                if not isinstance(current, str):
+                    raise ActionError(f"the name of {info.name} cannot be read, so it cannot be retyped safely")
+                named = bn.Type.named_type_from_registered_type(bv, type_name)
+                func.create_user_var(info.var, named, current)
+    except ActionError:
+        raise
+    except Exception as exc:
+        raise ActionError(f"applying {decision.name} failed: {exc}") from None
+    _safe(lambda: bv.update_analysis())
+    return ApplyResult(
+        decision.name,
+        decision.mode,
+        len(decision.members),
+        len(decision.additions),
+        retype,
+        info.name,
+    )
