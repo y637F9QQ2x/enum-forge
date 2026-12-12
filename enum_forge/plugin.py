@@ -11,9 +11,11 @@ Two commands start the same flow:
 The flow collects the evidence (see :mod:`.core.extract`), shows the proposed
 enumeration in a preview where the name, prefix and kind can be changed and the C
 text edited, and applies it (defining or extending the enumeration and retyping the
-variable) as one undo step.  When the function's High Level IL has not been generated
-yet, it is generated in a background task first.  Results and failures go to the log
-and the status bar; failures also open a message box.
+variable) as one undo step.  With Binary Ninja's UI, the evidence (the function's High
+Level IL, generated first when needed, and the file's types) is read in a background
+task that can be cancelled; the task ends before the choice of variable and the
+preview are shown on the main thread.  Without a UI everything runs at once.  Results
+and failures go to the log and the status bar; failures also open a message box.
 """
 
 from __future__ import annotations
@@ -232,33 +234,82 @@ def _on_main_thread(func: Callable[[], Any]) -> Any:
     return outcome["value"]
 
 
-class _HlilTask(bn.BackgroundTaskThread):
-    """Generates a function's High Level IL, which can take a while, then continues on the main thread."""
+StopCheck = Optional[Callable[[], bool]]
+Prepare = Callable[[StopCheck], Callable[[], None]]
+"""``prepare(should_stop)`` reads the evidence and returns what is left to do on the main thread."""
 
-    def __init__(self, func: Any, title: str, then: Callable[[], None]) -> None:
-        super().__init__(f"{TITLE}: generating the High Level IL of {adapter.function_name(func)}", False)
+
+class _ForgeTask(bn.BackgroundTaskThread):
+    """Reads the evidence in a cancellable background task, then continues on the main thread.
+
+    The task generates the function's High Level IL when needed, then reads it (the
+    function's tree, the candidates and the file's types) while polling for a cancel.
+    It leaves the status bar before the choice of variable and the preview, which run
+    on the main thread together with the change itself.
+    """
+
+    def __init__(self, func: Any, title: str, prepare: Prepare) -> None:
+        name = adapter.function_name(func)
+        super().__init__(f"{TITLE}: generating the High Level IL of {name}", True)
         self.func = func
+        self.function = name
         self.title = title
-        self.then = then
+        self.prepare = prepare
 
     def run(self) -> None:
         try:
             _guarded(self.title, self._work)
         finally:
-            self.finish()
+            self.finish()  # idempotent: _work finishes the task before the preview
+
+    def _stop_requested(self) -> bool:
+        return bool(self.cancelled)
+
+    def _check_cancelled(self) -> None:
+        if self.cancelled:
+            raise adapter.Cancelled()
 
     def _work(self) -> None:
+        self.progress = f"{TITLE}: generating the High Level IL of {self.function}"
         if adapter.hlil_of(self.func) is None:
-            raise adapter.ActionError(f"the High Level IL of {adapter.function_name(self.func)} cannot be generated")
-        _on_main_thread(self.then)
+            raise adapter.ActionError(f"the High Level IL of {self.function} cannot be generated")
+        self._check_cancelled()
+        self.progress = f"{TITLE}: reading the High Level IL of {self.function}"
+        try:
+            interact = self.prepare(self._stop_requested)
+        except EnumForgeError:
+            self._check_cancelled()  # a reading cut short by the cancel is no failure to report
+            raise
+        self._check_cancelled()
+        self.finish()  # leave the status bar before the choice and the preview
+        _on_main_thread(interact)
 
 
-def _with_hlil(func: Any, title: str, then: Callable[[], None]) -> None:
-    """Run ``then`` now when the function's HLIL exists (or without a UI), else after a background task makes it."""
-    if adapter.hlil_available(func) or not _ui_enabled():
-        then()
+def _run(func: Any, title: str, prepare: Prepare) -> None:
+    """Read the evidence in a cancellable background task with a UI; without one, right here."""
+    if not _ui_enabled():
+        prepare(None)()
         return
-    _HlilTask(func, title, then).start()
+    _ForgeTask(func, title, prepare).start()
+
+
+def _prepared(bv: Any, func: Any, var: Any, tree: Any, should_stop: StopCheck) -> Callable[[], None]:
+    """Read the file's types (and the evidence, once the variable is known); return what runs on the main thread.
+
+    ``var`` is a variable, or an :class:`~.bn_adapter.Choice` to ask on the main thread.
+    """
+    follow = _follow_copies()
+    types = adapter.view_types(bv, should_stop=should_stop)
+    if isinstance(var, adapter.Choice):
+        choice = var
+
+        def interact() -> None:
+            chosen = choice.pick(_choose)
+            _forge(adapter.start_session(bv, func, chosen, tree, follow_copies=follow, types=types))
+
+        return interact
+    session = adapter.start_session(bv, func, var, tree, follow_copies=follow, types=types)
+    return functools.partial(_forge, session)
 
 
 # ------------------------------------------------------------------- preview
@@ -430,22 +481,22 @@ def forge_from_line(bv: Any, instr: Any) -> None:
         raise adapter.ActionError("the line does not belong to a function")
     cursor = ui_bridge.cursor_variable(bv, func)
 
-    def run() -> None:
-        _, var, tree = adapter.line_target(instr, _choose, cursor)
-        _forge(adapter.start_session(bv, func, var, tree, follow_copies=_follow_copies()))
+    def prepare(should_stop: StopCheck) -> Callable[[], None]:
+        _, var, tree = adapter.line_target(instr, None, cursor, should_stop=should_stop)
+        return _prepared(bv, func, var, tree, should_stop)
 
-    _with_hlil(func, "Forge Enum from Variable", run)
+    _run(func, "Forge Enum from Variable", prepare)
 
 
 @_command("Forge Enum for Variable")
 def forge_for_function(bv: Any, func: Any) -> None:
     cursor = ui_bridge.cursor_variable(bv, func)
 
-    def run() -> None:
-        var, tree = adapter.function_target(func, _choose, cursor)
-        _forge(adapter.start_session(bv, func, var, tree, follow_copies=_follow_copies()))
+    def prepare(should_stop: StopCheck) -> Callable[[], None]:
+        var, tree = adapter.function_target(func, None, cursor, should_stop=should_stop)
+        return _prepared(bv, func, var, tree, should_stop)
 
-    _with_hlil(func, "Forge Enum for Variable", run)
+    _run(func, "Forge Enum for Variable", prepare)
 
 
 # ------------------------------------------------------------------ validity

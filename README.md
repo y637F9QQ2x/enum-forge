@@ -25,15 +25,14 @@ as you learn what they mean.
 
 ## Why
 
-Binary Ninja has no built-in way to turn the constants a variable is checked against
-into an enumeration: you read the `switch` and the comparisons, type the enumeration
-by hand and retype the variable. This extension implements the workflow requested in
-the feature request
-[Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497)
-("Smart create enumeration based on its comparison against constant values").
-IDA users know a similar workflow from
-[milankovo/ida_enums_helper](https://github.com/milankovo/ida_enums_helper), which
-inspired this extension.
+At the time of writing, Binary Ninja has no built-in command that turns the constants a
+variable is checked against into an enumeration: you read the `switch` and the
+comparisons, type the enumeration by hand and retype the variable. The idea of a
+"Create Enum From Variable" command comes from the Binary Ninja team, in the feature
+request
+[Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497).
+Enum Forge is one small, independent attempt at that workflow as an extension; see
+[Prior art](#prior-art) for the work it builds on.
 
 ## Installation
 
@@ -63,12 +62,13 @@ wins. Otherwise Forge Enum from Variable uses the line: on a `switch` line its v
 on a `case` line the variable of the switch it belongs to, on any other line the
 variables compared or tested there, and failing that every variable the line uses. When
 a line names several variables, a list shows how many distinct constants each one is
-compared with, so the right one is easy to pick.
+compared with, to help you pick the right one.
 
 In the other views of a function (disassembly, Medium Level IL, Pseudo C, linear), use
 Forge Enum for Variable...: it also takes the variable under the cursor when there is one.
-When the function's High Level IL has not been generated yet, it is generated in a
-background task first.
+With the UI, the function's High Level IL (generated first when it does not exist yet)
+and the file's types are read in a background task that can be cancelled; the list of
+variables and the preview open once it has finished.
 
 ## How the values are collected
 
@@ -90,8 +90,10 @@ Zero-extensions, sign-extensions and low-part casts around `x` or `K` are looked
 
 **Copies are followed** (setting below): `y = x`, `int32_t y = x` and phi functions
 connect SSA versions, and constants compared with a connected version count for `x`.
-Because this works on SSA versions, a variable that is reused for something unrelated
-later in the function does not leak its constants into the enumeration.
+Because this works on SSA versions, a copy that is later reused for something unrelated
+does not leak the constants of its later versions into the enumeration, unless a phi
+function joins them. Every version of the variable itself counts, together with the
+variables copied into or out of it.
 
 **Ignored on purpose**: truncation masks (`x & 0xff`, `x & 0xffff`, `x & 0xffffffff`,
 or a mask with every bit of the operand), `x & 0`, `x | 0` and `x | -1`, and bit indices
@@ -225,6 +227,32 @@ without a preview.
   not read as values of `x`.
 * Members are generated from values; meaningful names are yours to give.
 
+## Prior art
+
+Enum Forge builds on ideas that others had first. Many thanks to their authors for
+sharing them openly:
+
+- [Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497),
+  opened by xusheng6, where plafosse of the Binary Ninja team suggested a "Create Enum
+  From Variable" command: scan the IL for the constants a variable is compared with and
+  the switches that use it, and create placeholder members to rename. Enum Forge is
+  modelled on that suggestion.
+- [ida_enums_helper](https://github.com/milankovo/ida_enums_helper) by milankovo (MIT)
+  is an IDA Pro plugin for the Hex-Rays decompiler with a similar workflow: it gathers
+  the constants that a variable, and the variables it is copied to or from, are
+  assigned, compared with or switched on, lets you name the new members in one editable
+  list, and retypes the variables. It inspired this extension, and it also handles
+  global variables and structure fields, which Enum Forge does not.
+- [auto-enum](https://github.com/junron/auto-enum) by junron (MIT), for IDA and Binary
+  Ninja, takes a complementary approach: it applies known enumerations to the arguments
+  of standard library and API functions.
+
+Enum Forge is a modest helper that covers only part of this ground, and it is not meant
+to replace any of these projects. No code from these projects is used; this
+implementation follows the public Binary Ninja Python API documentation for High Level
+IL and types. Enum Forge is not affiliated with or endorsed by Vector 35, Hex-Rays, or
+the authors of ida_enums_helper and auto-enum.
+
 ## Development
 
 The algorithms live in `enum_forge/core/` and use only the Python standard library:
@@ -247,10 +275,27 @@ function symbols (raw and demangled names), enumeration types keyed by qualified
 the way the core keys them, and undo actions. `tests/test_api_conformance.py` compares the
 fake's signatures, fields and enum values, and the plugin's calls and the IL operand
 names it reads, with the Python sources of an installed Binary Ninja when one is found
-(set `BN_API_PATH` to the directory that contains the `binaryninja` package to check a
-specific installation); otherwise it is skipped, as it is on CI. The core keeps 100% line
-and branch coverage, and its parsers and planners are fuzzed with fixed seeds.
+(see the variable below to check a specific installation); otherwise it is skipped, as
+it is on CI. The core keeps 100% line and branch coverage, and its parsers and planners
+are fuzzed with fixed seeds.
+
+| Variable | Effect |
+| --- | --- |
+| `BN_API_PATH` | directory containing the `binaryninja` package for `tests/test_api_conformance.py` |
 
 ## License
+
+Two parts of this repository rely on material that Vector 35 publishes, with thanks;
+neither is part of the plugin itself:
+
+* `.github/workflows/release.yml` is the release workflow of
+  [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License),
+  copied unmodified as its header invites. Its notice is in `.github/PROVENANCE.md`.
+* The stand-ins in `tests/fake_binaryninja/` were written for these tests and contain no
+  code of Binary Ninja, but they repeat the names, signatures and enumeration values of
+  the Binary Ninja Python API
+  ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api), MIT License,
+  Copyright (c) 2015-2026 Vector 35 Inc) so that the tests can run without Binary Ninja.
+  Their notice is in `tests/fake_binaryninja/PROVENANCE.md`.
 
 MIT, see [LICENSE](LICENSE).

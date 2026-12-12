@@ -234,6 +234,22 @@ def test_ssa_copies_are_followed_by_version_only():
     assert values == [(1, KIND_CASE), (2, KIND_CASE), (5, KIND_EQUAL)]
 
 
+def test_every_version_of_the_target_counts():
+    # Unlike a copy, the target itself is never followed by version only: X#4 (a later,
+    # unrelated use of X) still counts, and Y, copied into it, joins the collection.
+    root = block(
+        var_init(X, const(1), version=1),
+        cmp_e(var(X, 1), const(3)),
+        var_init(X, var(Y, 2), version=4),
+        cmp_e(var(X, 4), const(9)),
+    )
+    collection = collect_observations(root, X)
+    values = [(o.value, o.kind) for o in collection.observations]
+    assert (3, KIND_EQUAL) in values and (9, KIND_EQUAL) in values
+    assert values == [(1, KIND_ASSIGN), (3, KIND_EQUAL), (9, KIND_EQUAL)]
+    assert collection.copies == frozenset({Y})
+
+
 def test_aliases_of_is_bounded():
     chain = [var_init((1, 0, 100 + n), var((1, 0, 99 + n))) for n in range(1, 20)]
     root = block(var_init((1, 0, 100), var(X)), *chain)

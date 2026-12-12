@@ -8,7 +8,12 @@ exhaust Python's recursion limit, and stops at the limits of :class:`TreeLimits`
 
 Whatever a describe callback returns (or raises) is sanitized: a field of the wrong
 type or out of range is dropped, an object that cannot be described becomes an
-``UNKNOWN`` node, and the result is marked ``truncated`` whenever information was lost.
+``UNKNOWN`` node, and the result is marked ``truncated`` whenever information was lost
+(including when the describe callback reports that it cut an object short).
+
+A caller that runs in a cancellable task passes ``should_stop``: it is polled every
+:data:`POLL_INTERVAL` described objects, and the walk ends (marked ``truncated``) once
+it returns True.
 """
 
 from __future__ import annotations
@@ -19,9 +24,11 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from .model import MAX_EXPR_SIZE, ILExpr, VarRef, is_address, is_int, is_value
 
-__all__ = ("DEFAULT_LIMITS", "UNKNOWN_OP", "BuiltTree", "NodeInfo", "TreeLimits", "build_tree")
+__all__ = ("DEFAULT_LIMITS", "POLL_INTERVAL", "UNKNOWN_OP", "BuiltTree", "NodeInfo", "TreeLimits", "build_tree")
 
 UNKNOWN_OP = "UNKNOWN"
+POLL_INTERVAL = 1024
+"""How many objects :func:`build_tree` describes between two calls of ``should_stop``."""
 _OP_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 _ROLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 _MAX_SOURCES = 1024
@@ -33,7 +40,9 @@ class NodeInfo:
 
     ``children`` are ``(role, object)`` pairs that :func:`build_tree` describes in
     turn.  The other fields are copied into the :class:`~.model.ILExpr` when they are
-    valid and dropped otherwise.
+    valid and dropped otherwise.  ``truncated`` is True when the callback could not
+    report everything about the object (an operand list it cut short, say); it marks
+    the tree ``truncated`` (any other value is ignored).
     """
 
     op: Any
@@ -44,6 +53,7 @@ class NodeInfo:
     constant: Any = None
     sources: Any = ()
     index: Any = None
+    truncated: Any = False
 
 
 @dataclass(frozen=True)
@@ -80,7 +90,7 @@ def _sanitize(info: Any) -> Tuple[_Fields, List[Tuple[str, Any]], bool]:
     """``(fields, children, lossy)`` of a describe result; ``lossy`` when anything was dropped."""
     if not isinstance(info, NodeInfo):
         return (UNKNOWN_OP, 0, None, None, None, (), None), [], True
-    lossy = False
+    lossy = info.truncated is True
     op = info.op if isinstance(info.op, str) and _OP_RE.match(info.op) else UNKNOWN_OP
     lossy |= op != info.op
     size = info.size if is_int(info.size) and 0 <= info.size <= MAX_EXPR_SIZE else 0
@@ -110,7 +120,21 @@ def _sanitize(info: Any) -> Tuple[_Fields, List[Tuple[str, Any]], bool]:
     return (op, size, address, var, constant, sources, index), children, lossy
 
 
-def build_tree(root: Any, describe: Callable[[Any], Any], limits: TreeLimits = DEFAULT_LIMITS) -> BuiltTree:
+def _stop_requested(should_stop: Callable[[], Any]) -> bool:
+    """What ``should_stop()`` says; a callback that raises counts as a request to stop."""
+    try:
+        return bool(should_stop())
+    except Exception:
+        return True
+
+
+def build_tree(
+    root: Any,
+    describe: Callable[[Any], Any],
+    limits: TreeLimits = DEFAULT_LIMITS,
+    *,
+    should_stop: Optional[Callable[[], Any]] = None,
+) -> BuiltTree:
     """Convert the IL object ``root`` (and everything below it) into an :class:`ILExpr` tree.
 
     ``describe(obj)`` returns a :class:`NodeInfo` for an IL object, or None when the
@@ -119,6 +143,11 @@ def build_tree(root: Any, describe: Callable[[Any], Any], limits: TreeLimits = D
     described, nodes deeper than ``limits.max_depth`` lose their children, and a node
     keeps at most ``limits.max_children`` children; each of these cuts sets
     ``truncated``.
+
+    ``should_stop`` (when given) is called after every :data:`POLL_INTERVAL` described
+    objects; when it returns True (or raises), the walk ends and ``truncated`` is set.
+    The root is always described first, so a stopped walk still has a root when the
+    root is readable.  Deciding whether the caller was cancelled is up to the caller.
     """
     if not isinstance(limits, TreeLimits):
         raise TypeError("limits must be a TreeLimits")
@@ -128,6 +157,14 @@ def build_tree(root: Any, describe: Callable[[Any], Any], limits: TreeLimits = D
     stack: List[Tuple[Any, int, str, int]] = [(root, -1, "", 0)]
     while stack:
         if len(entries) >= limits.max_nodes:
+            truncated = True
+            break
+        if (
+            should_stop is not None
+            and entries
+            and len(entries) % POLL_INTERVAL == 0
+            and _stop_requested(should_stop)
+        ):
             truncated = True
             break
         obj, parent, role, depth = stack.pop()

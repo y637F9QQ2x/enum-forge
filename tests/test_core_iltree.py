@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from enum_forge.core.iltree import DEFAULT_LIMITS, UNKNOWN_OP, NodeInfo, TreeLimits, build_tree
+from enum_forge.core.iltree import DEFAULT_LIMITS, POLL_INTERVAL, UNKNOWN_OP, NodeInfo, TreeLimits, build_tree
 from enum_forge.core.model import VarRef
 
 
@@ -143,6 +143,56 @@ def test_very_deep_trees_do_not_recurse():
         node = Obj("NEG", ("src", node))
     tree = build_tree(node, describe, TreeLimits(max_depth=10_000))
     assert tree.nodes == 5001 and not tree.truncated
+
+
+def test_a_node_the_describe_callback_cut_short_marks_the_tree():
+    tree = build_tree(Obj("BLOCK", ("body", Obj("NOP")), truncated=True), describe)
+    assert tree.truncated and [child.op for _, child in tree.root.children] == ["NOP"]
+    for value in ("yes", 1, None, False):  # only True counts; anything else is ignored without failing
+        tree = build_tree(Obj("BLOCK", ("body", Obj("NOP")), truncated=value), describe)
+        assert not tree.truncated and tree.nodes == 2
+
+
+def _wide(count):
+    return Obj("BLOCK", *[("body", Obj("NOP")) for _ in range(count)])
+
+
+def test_should_stop_ends_the_walk():
+    described = []
+
+    def counting(obj):
+        described.append(obj)
+        return describe(obj)
+
+    asked = []
+
+    def stop():
+        asked.append(len(described))
+        return True
+
+    tree = build_tree(_wide(5000), counting, should_stop=stop)
+    assert POLL_INTERVAL == 1024
+    assert tree.truncated and tree.root.op == "BLOCK"
+    assert tree.nodes == len(described) <= POLL_INTERVAL and asked == [POLL_INTERVAL]
+
+
+def test_should_stop_is_polled_and_a_failing_callback_stops():
+    calls = []
+
+    def keep_going():
+        calls.append(True)
+        return False
+
+    tree = build_tree(_wide(3000), describe, should_stop=keep_going)
+    assert not tree.truncated and tree.nodes == 3001 and len(calls) == 3001 // POLL_INTERVAL
+
+    def broken():
+        raise RuntimeError("cancelled?")
+
+    tree = build_tree(_wide(3000), describe, should_stop=broken)
+    assert tree.truncated and tree.nodes == POLL_INTERVAL
+    small = build_tree(_wide(10), describe, should_stop=broken)  # never polled: fewer nodes than the interval
+    assert not small.truncated and small.nodes == 11
 
 
 def test_limits_validation():

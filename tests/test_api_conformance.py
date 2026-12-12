@@ -176,7 +176,7 @@ PROPERTIES = [
     ("types", "CoreSymbol", ["name", "short_name", "full_name", "raw_name"]),
     ("types", "QualifiedName", ["name", "join"]),
     ("highlevelil", "HighLevelILFunction", ["root", "ssa_form", "non_ssa_form", "source_function", "instructions"]),
-    ("highlevelil", "HighLevelILInstruction", ["operation", "size", "address", "detailed_operands"]),
+    ("highlevelil", "HighLevelILInstruction", ["operation", "size", "address", "detailed_operands", "parent"]),
     ("variable", "Variable", ["name", "type", "function"]),
     ("variable", "CoreVariable", ["source_type"]),
     ("mediumlevelil", "SSAVariable", ["name"]),
@@ -189,6 +189,7 @@ PROPERTIES = [
     ("interaction", "MultilineTextField", ["result"]),
     ("interaction", "ChoiceField", ["result"]),
     ("interaction", "CheckboxField", ["result"]),
+    ("plugin", "BackgroundTask", ["progress", "can_cancel", "cancelled", "finished"]),
 ]
 
 
@@ -536,6 +537,19 @@ def test_function_name_is_the_raw_symbol_name():
     assert "BNGetSymbolShortName" in ast.unparse(_definition("types", "CoreSymbol.short_name"))
 
 
+def test_type_mapping_iteration_yields_pairs_one_at_a_time():
+    """Why view_types iterates ``bv.types`` instead of calling ``items()``, which builds every Type first."""
+    method = _definition("binaryview", "TypeMapping.__iter__")
+    pairs = [
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Yield) and isinstance(node.value, ast.Tuple) and len(node.value.elts) == 2
+    ]
+    assert pairs, "TypeMapping.__iter__ no longer yields (name, type) pairs"
+    assert "_build_type_cache" in ast.unparse(_definition("binaryview", "TypeMapping.items"))
+    assert "TypeMapping(self)" in ast.unparse(_definition("binaryview", "BinaryView.types"))  # a fresh one per access
+
+
 def test_a_str_type_name_is_one_component():
     """Why the adapter keeps the QualifiedName keys of ``bv.types``: ``str`` names become one component."""
     source = ast.unparse(_definition("types", "QualifiedName.__init__"))
@@ -543,3 +557,39 @@ def test_a_str_type_name_is_one_component():
     assert "_types.QualifiedName(name)._to_core_struct()" in ast.unparse(_definition("binaryview", "BinaryView.get_type_by_name"))
     assert fake.QualifiedName("Foo::Color") != fake.QualifiedName(["Foo", "Color"])
     assert str(fake.QualifiedName(["Foo", "Color"])) == "Foo::Color"
+
+
+# ------------------------------------------------------------------ provenance
+
+MIN_COPIED_TEXT = 24
+"""Shortest text (with at least one space) counted as copied when it appears verbatim in the real API."""
+
+
+def _texts(path: str) -> List[str]:
+    """The string constants (and the literal parts of f-strings) of a Python file, whitespace-normalized."""
+    with open(path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    texts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = " ".join(node.value.split())
+            if len(text) >= MIN_COPIED_TEXT and " " in text:
+                texts.append(text)
+    return texts
+
+
+def test_no_text_is_copied_from_the_real_api():
+    """The plugin and the stand-ins share names and signatures with the real API, never its messages or docs."""
+    assert API is not None
+    corpus = []
+    for folder, _, names in os.walk(API):
+        for name in sorted(names):
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+                    corpus.append(" ".join(handle.read().split()))
+    real = "\n".join(corpus)
+    ours = [os.path.join(ROOT, "tests", "fake_binaryninja", package, "__init__.py") for package in ("binaryninja", "binaryninjaui")]
+    for folder, _, names in os.walk(os.path.join(ROOT, "enum_forge")):
+        ours.extend(os.path.join(folder, name) for name in sorted(names) if name.endswith(".py"))
+    copied = [(os.path.relpath(path, ROOT), text) for path in ours for text in _texts(path) if text in real]
+    assert not copied, f"text found verbatim in the Binary Ninja API sources: {copied}"

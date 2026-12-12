@@ -31,6 +31,7 @@ VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 ALLOWED_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
 FORBIDDEN_NAME_WORDS = ("binary ninja", "binaryninja", "binja", "plugin", "extension")
 PLATFORMS = ["Darwin", "Linux", "Windows"]
+INSTALL = "Install via the Extension Manager (Plugins > Manage Extensions)."
 
 
 @pytest.fixture(scope="module")
@@ -60,7 +61,7 @@ def test_metadata_version_api_and_type(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
 
 
 def test_name(manifest):
@@ -86,6 +87,11 @@ def test_descriptions(manifest):
         "never renaming",
     ):
         assert phrase in long, phrase
+    # Shown by the Extension Manager instead of the README: Markdown with these sections,
+    # and no relative links (they would not resolve there).
+    assert len(long) >= 100 and "\n## Features\n" in long and "\n## Usage\n" in long
+    for target in re.findall(r"\]\(([^)]+)\)", long):
+        assert target.startswith("https://"), target
     from enum_forge import plugin
 
     assert len(plugin.COMMANDS) == 2  # both commands are described above
@@ -96,6 +102,7 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    assert all(text == INSTALL for text in instructions.values())
 
 
 def test_author_dependencies_and_minimum_version(manifest):
@@ -169,8 +176,49 @@ def test_readme_documents_commands_settings_and_naming():
     for pattern in ("PREFIX_0x10", "PREFIX_NEG_0x1", "PREFIX_NONE", "PREFIX_FLAG_4", "PREFIX_MASK_0x30"):
         assert pattern in readme, pattern
     assert "3497" in readme and "ida_enums_helper" in readme
+    assert "\n## Prior art\n" in readme
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    assert "ida_enums_helper" in prior_art and "3497" in prior_art and "(MIT)" in prior_art
+    assert "auto-enum" in prior_art and "milankovo" in prior_art and "junron" in prior_art
+    assert "No code from" in readme and "not affiliated with or endorsed by" in prior_art
+    license_section = readme.split("\n## License\n", 1)[1]
+    assert "Vector35/sample_plugin" in license_section and "Vector35/binaryninja-api" in license_section
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    assert "`BN_API_PATH`" in readme
     for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert target.startswith("https://"), target
+
+
+NOTICES = {
+    ".github/PROVENANCE.md": "Copyright (c) <year> <copyright holders>",
+    "tests/fake_binaryninja/PROVENANCE.md": "Copyright (c) 2015-2026 Vector 35 Inc",
+}
+"""Third-party material in the repository: where its notice is, and the copyright line it reproduces."""
+
+
+def test_third_party_material_is_credited_with_its_notice():
+    readme = _read("README.md")
+    license_section = readme.split("\n## License\n", 1)[1]
+    for name, copyright_line in NOTICES.items():
+        text = _read(name)
+        assert copyright_line in text and "Permission is hereby granted, free of charge" in text, name
+        assert "not affiliated with or endorsed by Vector 35" in text, name
+        assert f"`{name}`" in license_section, name
+    assert "uses: Vector35/plugin_actions@v1" in _read(".github/workflows/release.yml")
+
+
+PERSONAL_PATH = re.compile(r"[A-Za-z]:[\\/]+(?:Us" + r"ers|To" + r"ols)[\\/]|/ho" + r"me/\w|/Us" + r"ers/\w|App" + r"Data[\\/]")
+"""Machine or home paths that no shipped file may contain (spelled in pieces so this file does not match)."""
+
+
+def test_no_personal_paths_in_shipped_files():
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = [name for name in subdirectories if name not in ("__pycache__", ".pytest_cache", ".git")]
+        for name in files:
+            if name.endswith((".py", ".md", ".json", ".toml", ".yml")) or name in ("LICENSE", ".gitignore", ".gitattributes"):
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    found = PERSONAL_PATH.search(handle.read())
+                assert found is None, f"{os.path.relpath(os.path.join(directory, name), ROOT)}: {found.group(0) if found else ''}"
 
 
 def test_no_author_byline_in_the_readme():

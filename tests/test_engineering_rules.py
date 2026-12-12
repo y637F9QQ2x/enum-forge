@@ -81,7 +81,9 @@ def test_the_required_layout_exists():
         "tests/test_registration.py",
         "tests/test_core_fuzz.py",
     } <= tests
-    for module in ("model", "iltree", "extract", "cluster", "classify", "layout", "naming", "cenum", "merge", "forge", "review"):
+    for module in (
+        "errors", "model", "iltree", "extract", "cluster", "classify", "layout", "naming", "cenum", "merge", "forge", "review"
+    ):
         assert f"tests/test_core_{module}.py" in tests, module
 
 
@@ -148,7 +150,34 @@ DANGEROUS_MODULES = {
     "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc", "requests",
     "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execve", "execl", "startfile", "fork", "remove", "unlink"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink"}
+"""``os`` functions plugin code must not call, besides every ``spawn*``, ``exec*`` and ``posix_spawn*``."""
+
+
+def _dangerous_os(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(("spawn", "exec", "posix_spawn"))
+
+
+def _forbidden_os_uses(tree: ast.AST) -> list:
+    """Calls of forbidden ``os`` functions, through ``os``, an ``import os as`` alias or ``from os import``."""
+    aliases = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(alias.asname for alias in node.names if alias.name == "os" and alias.asname)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module == "os":
+            found.extend(
+                f"line {node.lineno}: from os import {alias.name}"
+                for alias in node.names
+                if alias.name == "*" or _dangerous_os(alias.name)
+            )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in aliases:
+                if _dangerous_os(func.attr):
+                    found.append(f"line {node.lineno}: {func.value.id}.{func.attr}()")
+    return found
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
@@ -162,10 +191,26 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "os":
-                    assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
                 if func.value.id == "importlib":
                     assert func.attr != "import_module", f"{_rel(path)}:{node.lineno}"
+    assert not _forbidden_os_uses(tree), f"{_rel(path)}: {_forbidden_os_uses(tree)}"
+
+
+def test_the_os_check_catches_every_form():
+    for source in (
+        "from os import execvp",
+        "from os import path, system as run",
+        "from os import *",
+        "import os as o\no.system('x')",
+        "import os\nos.posix_spawnp('x', ['x'], {})",
+        "import os\nos.spawnlpe(0, 'x', 'x', {})",
+        "import os\nos.execvpe('x', ['x'], {})",
+        "import os\nos.forkpty()",
+        "import os\nos.unlink('x')",
+    ):
+        assert _forbidden_os_uses(ast.parse(source)), source
+    harmless = "import os\nos.path.join('a', 'b')\nos.environ.get('X')\nfrom os import path, sep\nimport os.path as p\np.exists('x')"
+    assert _forbidden_os_uses(ast.parse(harmless)) == []
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

@@ -2,7 +2,9 @@
 
 Names, signatures and enum values follow the real ``binaryninja`` module (see
 ``tests/test_api_conformance.py``, which checks them against an installed Binary Ninja
-when one is found).  Everything records what happened (registered commands, settings,
+when one is found).  The stand-in is written for this project: it reproduces only that
+public interface of the Binary Ninja Python API (Vector35/binaryninja-api, MIT license)
+and contains no Binary Ninja code or messages.  Everything records what happened (registered commands, settings,
 log messages, prompts, forms, message boxes) so tests can assert on it, and
 :func:`reset` forgets all of it.
 
@@ -494,10 +496,20 @@ class Settings:
 
 class BackgroundTask:
     def __init__(self, initial_progress_text: str = "", can_cancel: bool = False) -> None:
+        self.progress_texts: List[str] = []
+        """Test helper: every progress text the task showed, the initial one first."""
         self.progress = initial_progress_text
         self.can_cancel = can_cancel
         self.cancelled = False
         self.finished = False
+
+    @property
+    def progress(self) -> str:
+        return self.progress_texts[-1] if self.progress_texts else ""
+
+    @progress.setter
+    def progress(self, value: str) -> None:
+        self.progress_texts.append(str(value))
 
     def cancel(self) -> None:
         self.cancelled = True
@@ -735,7 +747,7 @@ def _type_key(name: Any) -> Tuple[str, ...]:
 def _convert_integer(value: int, signed: bool, width: int) -> int:
     """Binary Ninja's ``convert_integer``: ``value`` truncated to ``width`` bytes, read signed or unsigned."""
     if width not in (1, 2, 4, 8):
-        raise ValueError("Width must be 1, 2, 4, or 8 bytes")
+        raise ValueError(f"the fake converts 1-, 2-, 4- and 8-byte integers only, not {width}-byte ones")
     bits = 8 * width
     value &= (1 << bits) - 1
     if signed and value >> (bits - 1):
@@ -785,10 +797,10 @@ class Type:
     def enumeration(arch: Any = None, members: Any = None, width: Any = None, sign: Any = False) -> "EnumerationType":
         if width is None:
             if arch is None:
-                raise ValueError("One of the following parameters must not be None: (arch, width)")
+                raise ValueError("the fake needs a width or an architecture to size an enumeration")
             width = arch.address_size
         if width == 0:
-            raise ValueError("enumeration width must not be 0")
+            raise ValueError("the fake does not build zero-byte enumerations")
         return EnumerationType(_member_list(members or []), width, bool(sign))
 
     @staticmethod
@@ -818,7 +830,7 @@ def _member_list(members: Any) -> List[Tuple[str, Optional[int]]]:
         elif isinstance(member, str):
             name, value = member, None
         else:
-            raise ValueError(f"Member type {member} not supported")
+            raise ValueError(f"the fake cannot use {member!r} as an enumeration member")
         if value is not None and not isinstance(value, int):
             raise TypeError("member values must be int")
         if value is not None and not 0 <= value <= (1 << 64) - 1:
@@ -988,7 +1000,9 @@ class FakeHLILInstruction:
     """An HLIL instruction: an operation, named operands and the scalar fields the plugin reads.
 
     Operands are ``(name, value, type name)`` like the real ``detailed_operands``; they
-    are also available as attributes (``instr.condition``).
+    are also available as attributes (``instr.condition``).  ``parent`` is the
+    instruction this one is an operand of (None for a function's root), set when the
+    tree is attached to a function (see ``tests/hlil_builder.py``).
     """
 
     def __init__(
@@ -999,6 +1013,7 @@ class FakeHLILInstruction:
         self._size = size
         self._address = address
         self.function: Any = None
+        self.parent: Optional[FakeHLILInstruction] = None
         self.expr_index = 0
         self.instr_index = 0
         self.broken = False
@@ -1043,9 +1058,12 @@ class FakeHLILFunction:
         self._ssa: Optional[FakeHLILFunction] = None
         self._non_ssa: Optional[FakeHLILFunction] = None
         self.ssa_error: Optional[BaseException] = None
+        self.root_reads = 0
+        """Test helper: how often ``root`` was read (reading the whole function starts there)."""
 
     @property
     def root(self) -> Optional[FakeHLILInstruction]:
+        self.root_reads += 1
         return self._root
 
     @property
@@ -1224,6 +1242,64 @@ class FakeFileMetadata:
         self.filename = filename
 
 
+class FakeTypeMapping:
+    """``binaryninja.binaryview.TypeMapping``, what ``BinaryView.types`` returns (a fresh one per access).
+
+    As in the real class, iterating a fresh mapping yields ``(QualifiedName, Type)``
+    pairs one at a time, building each Python ``Type`` object only when it is reached,
+    while ``items()``, ``keys()`` and ``len()`` build the objects of every type first.
+    The view counts the ``Type`` objects built in ``type_objects_built``.
+    """
+
+    def __init__(self, view: "FakeBinaryView") -> None:
+        self._view = view
+        self._cache: Optional[Dict[QualifiedName, Type]] = None
+
+    def _pairs(self) -> Iterator[Tuple[QualifiedName, Type]]:
+        for key, type_obj in list(self._view._types.items()):
+            self._view.type_objects_built += 1
+            yield QualifiedName(list(key)), type_obj
+
+    def __iter__(self) -> Iterator[Any]:
+        if self._cache is not None:
+            yield from self._cache  # names, once the cache is built
+            return
+        cache: Dict[QualifiedName, Type] = {}
+        for name, type_obj in self._pairs():
+            cache[name] = type_obj
+            yield name, type_obj
+        self._cache = cache
+
+    def _build_type_cache(self) -> Dict[QualifiedName, Type]:
+        if self._cache is None:
+            self._cache = dict(self._pairs())
+        return self._cache
+
+    def items(self) -> Any:
+        return self._build_type_cache().items()
+
+    def keys(self) -> Any:
+        return self._build_type_cache().keys()
+
+    def __len__(self) -> int:
+        return len(self._build_type_cache())
+
+    def __getitem__(self, key: Any) -> Type:
+        if self._cache is None:
+            found = self._view.get_type_by_name(key)
+            if found is None:
+                raise KeyError(key)
+            return found
+        return self._cache[key]
+
+    def __contains__(self, key: Any) -> bool:
+        try:
+            self[key]
+        except KeyError:
+            return False
+        return True
+
+
 class FakeBinaryView:
     """A view with types, functions and Binary Ninja-like undo actions."""
 
@@ -1236,6 +1312,8 @@ class FakeBinaryView:
         self.analysis_updates = 0
         self.define_error: Optional[BaseException] = None
         self.types_error: Optional[BaseException] = None
+        self.type_objects_built = 0
+        """Test helper: how many ``Type`` objects the mappings returned by ``types`` have built."""
         self._journal: Optional[List[Tuple[Callable[[], None], Callable[[], None]]]] = None
         self._journal_id = 0
         self._undo: List[List[Tuple[Callable[[], None], Callable[[], None]]]] = []
@@ -1261,11 +1339,11 @@ class FakeBinaryView:
     # -- types --------------------------------------------------------------------
 
     @property
-    def types(self) -> Dict[QualifiedName, Type]:
-        """``{QualifiedName: Type}``, like the real ``TypeMapping``'s items."""
+    def types(self) -> FakeTypeMapping:
+        """A fresh :class:`FakeTypeMapping` of the view's types, like the real ``TypeMapping``."""
         if self.types_error is not None:
             raise self.types_error
-        return {QualifiedName(list(key)): type_obj for key, type_obj in self._types.items()}
+        return FakeTypeMapping(self)
 
     @property
     def type_names(self) -> List[QualifiedName]:
@@ -1275,7 +1353,7 @@ class FakeBinaryView:
         if self.define_error is not None:
             raise self.define_error
         if name is None:
-            raise ValueError("name can only be None if named type is derived from string passed to type_obj")
+            raise ValueError("the fake needs a type name (it never parses one out of a type string)")
         if isinstance(type_obj, str):
             raise TypeError("the fake does not parse type strings")
         key = _type_key(name)
@@ -1369,6 +1447,7 @@ class FakeBinaryView:
 
 
 BinaryView = FakeBinaryView
+TypeMapping = FakeTypeMapping
 Function = FakeFunction
 CoreSymbol = FakeSymbol
 HighLevelILInstruction = FakeHLILInstruction

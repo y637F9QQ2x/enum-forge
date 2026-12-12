@@ -220,19 +220,30 @@ def _shorten(text: str) -> str:
     return text if len(text) <= _MAX_ECHO else text[: _MAX_ECHO - 3] + "..."
 
 
+_MAX_SIGNIFICANT_DIGITS = 64
+"""More significant digits than this do not fit in 64 bits in any base (2 or more)."""
+
+
+def _number_parts(digits: str) -> Tuple[str, int]:
+    """``(digits without the base prefix, base)`` of a number literal."""
+    if digits[:2] in ("0x", "0X"):
+        return digits[2:], 16
+    if digits[:2] in ("0b", "0B"):
+        return digits[2:], 2
+    if digits[:2] in ("0o", "0O"):
+        return digits[2:], 8
+    if len(digits) > 1 and digits[0] == "0":
+        return digits[1:], 8
+    return digits, 10
+
+
 def _parse_number(text: str, line: int) -> int:
-    digits = text.replace("'", "")
+    body, base = _number_parts(text.replace("'", ""))
+    # Checked before converting: int() of a huge decimal literal takes quadratic time.
+    if len(body.lstrip("0")) > _MAX_SIGNIFICANT_DIGITS:
+        raise ParseError(f"{_shorten(text)} does not fit in 64 bits", line)
     try:
-        if digits[:2] in ("0x", "0X"):
-            value = int(digits[2:], 16)
-        elif digits[:2] in ("0b", "0B"):
-            value = int(digits[2:], 2)
-        elif digits[:2] in ("0o", "0O"):
-            value = int(digits[2:], 8)
-        elif len(digits) > 1 and digits[0] == "0":
-            value = int(digits[1:], 8)
-        else:
-            value = int(digits, 10)
+        value = int(body, base)
     except ValueError:
         raise ParseError(f"{_shorten(text)!r} is not a valid number", line) from None
     if value > MAX_VALUE:

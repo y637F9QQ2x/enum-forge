@@ -157,7 +157,8 @@ def _statements(root: Any) -> List[Any]:
 
 
 def _attach(root: Any, hlil: Any) -> None:
-    """Give every node of ``root`` its function and an expression index; statements get instruction indices."""
+    """Give every node of ``root`` its function, its parent and an expression index; statements get instruction indices."""
+    root.parent = None
     stack = [root]
     index = 0
     while stack:
@@ -165,6 +166,9 @@ def _attach(root: Any, hlil: Any) -> None:
         node.function = hlil
         node.expr_index = index
         index += 1
-        stack.extend(reversed(_children(node)))
+        children = _children(node)
+        for child in children:
+            child.parent = node
+        stack.extend(reversed(children))
     for number, statement in enumerate(_statements(root)):
         statement.instr_index = number

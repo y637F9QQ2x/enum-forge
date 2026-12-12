@@ -13,7 +13,10 @@ Everything that touches the Binary Ninja API lives here:
   and retyping the variable in one undo step (:func:`apply_decision`).
 
 Prompts are passed in as callbacks, so the module runs against the fake API in
-``tests/``.  Every read of a Binary Ninja object is guarded: an object that does not
+``tests/``; without a callback, a needed prompt is handed back as a :class:`Choice` to
+ask later (on the main thread).  The readings that can take long (whole-function trees,
+the file's types) take a ``should_stop`` callback, which a cancellable background task
+passes.  Every read of a Binary Ninja object is guarded: an object that does not
 behave as expected is skipped rather than allowed to break the command.
 """
 
@@ -31,6 +34,8 @@ from .core.extract import Candidate, Collection, collect_observations, line_cand
 from .core.forge import (
     AUTO,
     MODE_APPEND,
+    MODE_CREATE,
+    MODE_REPLACE,
     Decision,
     ForgeOptions,
     Proposal,
@@ -38,7 +43,7 @@ from .core.forge import (
     propose,
     summarize_ignored,
 )
-from .core.iltree import BuiltTree, NodeInfo, TreeLimits, build_tree
+from .core.iltree import POLL_INTERVAL, BuiltTree, NodeInfo, TreeLimits, build_tree
 from .core.merge import ExistingEnum
 from .core.model import MAX_NAME_LENGTH, VarIdentity, VarRef, describe_kinds, is_identity, is_int, is_value
 from .core.naming import is_auto_name
@@ -49,6 +54,7 @@ __all__ = [
     "ActionError",
     "ApplyResult",
     "Cancelled",
+    "Choice",
     "ForgeSession",
     "VariableInfo",
     "ViewTypes",
@@ -80,10 +86,23 @@ MAX_OPERANDS = 64
 MAX_LIST_OPERAND = 8192
 """Most elements read from one list operand (the cases of a switch, the statements of a block)."""
 MAX_VARIABLES = 65_536
+"""Most variables (and, separately, parameters) of a function kept.
+
+The cap applies after the API has built its list: ``Function.vars`` has no lazy form.
+"""
 MAX_TYPES = 100_000
 """Most types of a file read when looking for enumerations and taken names."""
 MAX_ENUM_MEMBERS = 65_536
+"""Most members of an existing enumeration kept.
+
+The cap applies after the API has built its list: ``EnumerationType.members`` has no
+lazy form.
+"""
 MAX_REGISTERS = 4096
+_MAX_PARENT_STEPS = 64
+"""Most ``parent`` links followed from a ``case`` line to its switch."""
+_UNREADABLE = object()
+"""Marks an enumeration member whose value cannot be read."""
 MAX_CHOICES = 256
 """Most variables offered in a list."""
 TREE_LIMITS = TreeLimits()
@@ -118,6 +137,15 @@ def _safe(func: Callable[[], Any], default: Any = None) -> Any:
         return func()
     except Exception:
         return default
+
+
+StopCheck = Optional[Callable[[], Any]]
+"""``should_stop()`` returns True once a long reading should end (the task was cancelled)."""
+
+
+def _stop_requested(should_stop: StopCheck) -> bool:
+    """True when ``should_stop`` asks to stop; a callback that raises counts as a request to stop."""
+    return should_stop is not None and _safe(lambda: bool(should_stop()), True)
 
 
 def _enum_name(value: Any) -> str:
@@ -175,6 +203,10 @@ def describe_hlil(obj: Any) -> Optional[NodeInfo]:
     become children under their operand name, the ``var``/``dest`` variable of a
     variable read or initialisation becomes ``var``, the inputs of a phi function
     become ``sources`` and the ``constant`` of a constant becomes ``constant``.
+
+    More than :data:`MAX_OPERANDS` operands, or more than :data:`MAX_LIST_OPERAND`
+    elements in a list operand (the statements of a very large block), are cut and the
+    node is marked ``truncated``, so the tree says that part of it was not read.
     """
     if not _is_il(obj):
         return None
@@ -186,7 +218,11 @@ def describe_hlil(obj: Any) -> Optional[NodeInfo]:
     sources: List[VarRef] = []
     var: Optional[VarRef] = None
     constant: Optional[int] = None
-    operands = _safe(lambda: list(islice(obj.detailed_operands, MAX_OPERANDS)), []) or []
+    truncated = False
+    operands = _safe(lambda: list(islice(obj.detailed_operands, MAX_OPERANDS + 1)), []) or []
+    if len(operands) > MAX_OPERANDS:
+        truncated = True
+        operands = operands[:MAX_OPERANDS]
     for entry in operands:
         if not isinstance(entry, (tuple, list)) or len(entry) < 2 or not isinstance(entry[0], str):
             continue
@@ -194,6 +230,8 @@ def describe_hlil(obj: Any) -> Optional[NodeInfo]:
         if _is_il(value):
             children.append((role, value))
         elif isinstance(value, (list, tuple)):
+            if len(value) > MAX_LIST_OPERAND:
+                truncated = True
             for item in value[:MAX_LIST_OPERAND]:
                 if _is_il(item):
                     children.append((role, item))
@@ -215,12 +253,13 @@ def describe_hlil(obj: Any) -> Optional[NodeInfo]:
         constant,
         tuple(sources),
         _safe(lambda: obj.expr_index),
+        truncated=truncated,
     )
 
 
-def build_il_tree(root: Any, limits: TreeLimits = TREE_LIMITS) -> BuiltTree:
-    """The core tree of an HLIL instruction (and everything below it)."""
-    return build_tree(root, describe_hlil, limits)
+def build_il_tree(root: Any, limits: TreeLimits = TREE_LIMITS, *, should_stop: StopCheck = None) -> BuiltTree:
+    """The core tree of an HLIL instruction (and everything below it); ``should_stop`` can end it early."""
+    return build_tree(root, describe_hlil, limits, should_stop=should_stop)
 
 
 def function_name(func: Any) -> str:
@@ -250,7 +289,7 @@ def hlil_of(func: Any, *, generate: bool = True) -> Any:
     return hlil
 
 
-def function_tree(func: Any, hlil: Any = None) -> BuiltTree:
+def function_tree(func: Any, hlil: Any = None, *, should_stop: StopCheck = None) -> BuiltTree:
     """The core tree of a whole function: its HLIL SSA form, or its HLIL when SSA is unavailable."""
     hlil = hlil if hlil is not None else hlil_of(func)
     if hlil is None:
@@ -259,7 +298,7 @@ def function_tree(func: Any, hlil: Any = None) -> BuiltTree:
         root = _safe(lambda: form.root) if form is not None else None
         if root is None:
             continue
-        tree = build_il_tree(root)
+        tree = build_il_tree(root, should_stop=should_stop)
         if tree.root is not None:
             return tree
     raise ActionError(f"the High Level IL of {function_name(func)} cannot be read")
@@ -396,7 +435,14 @@ def variable_info(bv: Any, func: Any, var: Any) -> VariableInfo:
 
 
 def existing_enum(name: str, type_obj: Any) -> Optional[ExistingEnum]:
-    """An :class:`~.core.merge.ExistingEnum` for a Binary Ninja enumeration type, or None."""
+    """An :class:`~.core.merge.ExistingEnum` for a Binary Ninja enumeration type, or None.
+
+    Binary Ninja reports a member declared without a value as None and numbers it as
+    the previous value plus one.  The numbering is resolved over every member before
+    members whose names cannot be used are dropped, so dropping one never shifts the
+    values of the members after it.  An enumeration with a member whose value cannot
+    be read is not used (the numbering after it is unknown).
+    """
     if _type_class(type_obj) != "EnumerationTypeClass":
         return None
     width = _safe(lambda: int(type_obj.width), 0)
@@ -407,12 +453,20 @@ def existing_enum(name: str, type_obj: Any) -> Optional[ExistingEnum]:
     if raw is None:
         return None  # members that cannot be read: not an enumeration values can be merged into
     members: List[Tuple[str, Optional[int]]] = []
+    following = 0
     for member in raw:
+        value = _safe(lambda: member.value, _UNREADABLE)
+        if value is None:
+            actual = following  # default-numbered: the previous value plus one, as Binary Ninja numbers it
+        elif is_value(value):
+            actual = value
+        else:
+            return None  # the numbering after an unreadable value is unknown: never merged into
+        following = actual + 1
         member_name = _text(_safe(lambda: member.name))
-        value = _safe(lambda: member.value)
         if not member_name or any(ch in member_name for ch in "\x00\r\n"):
             continue
-        members.append((member_name, value if is_value(value) else None))
+        members.append((member_name, actual))
     try:
         return ExistingEnum(name, width, signed, tuple(members))
     except (TypeError, ValueError):
@@ -442,12 +496,33 @@ class ViewTypes:
         return self.qualified.get(name, name)
 
 
-def view_types(bv: Any, limit: int = MAX_TYPES) -> ViewTypes:
+def _type_items(mapping: Any) -> Iterator[Tuple[Any, Any]]:
+    """``(name, type)`` pairs of ``bv.types``, read one at a time.
+
+    ``TypeMapping.items()`` (like ``keys()`` and ``len()``) builds a Python ``Type``
+    object for every type of the file before returning, so a cap on the pairs kept
+    would not cap the work.  Iterating a fresh ``TypeMapping`` yields the pairs one at
+    a time instead; a plain mapping yields its keys, whose types are looked up.
+    """
+    for item in mapping:
+        if isinstance(item, tuple) and len(item) == 2:
+            yield item
+        else:
+            yield item, mapping[item]
+
+
+def view_types(bv: Any, limit: int = MAX_TYPES, should_stop: StopCheck = None) -> ViewTypes:
+    """The file's enumerations and type names: at most ``limit`` types, fewer when ``should_stop`` says so.
+
+    Either cut marks the result ``truncated``; ``should_stop`` is polled every
+    :data:`~.core.iltree.POLL_INTERVAL` types.
+    """
     enums: Dict[str, ExistingEnum] = {}
     qualified: Dict[str, Any] = {}
     others = set()
     members = set()
-    items = _safe(lambda: iter(bv.types.items()))
+    mapping = _safe(lambda: bv.types)
+    items = _safe(lambda: iter(_type_items(mapping))) if mapping is not None else None
     count = 0
     truncated = False
     if items is not None:
@@ -461,6 +536,9 @@ def view_types(bv: Any, limit: int = MAX_TYPES) -> ViewTypes:
                 break
             count += 1
             if count > limit:
+                truncated = True
+                break
+            if count % POLL_INTERVAL == 0 and _stop_requested(should_stop):
                 truncated = True
                 break
             name = _text(qualified_name)
@@ -493,7 +571,26 @@ def _candidate_label(var: Any, candidate: Optional[Candidate]) -> str:
     return f"{head}: {values}; {describe_kinds(candidate.kinds)}"
 
 
-def _pick(variables: Sequence[Any], labels: Sequence[str], choose: Chooser, prompt: str) -> Any:
+@dataclass(frozen=True)
+class Choice:
+    """A choice between variables that is still to be made.
+
+    :func:`line_target` and :func:`function_target` return one instead of a variable
+    when they are called without a ``choose`` callback and a prompt is needed: a
+    background task finds the candidates, and :meth:`pick` asks later, on the main
+    thread.
+    """
+
+    variables: Tuple[Any, ...]
+    labels: Tuple[str, ...]
+    prompt: str
+
+    def pick(self, choose: Chooser) -> Any:
+        """The variable picked with ``choose``; :class:`Cancelled` when the prompt is dismissed."""
+        return _ask(self.variables, self.labels, choose, self.prompt)
+
+
+def _ask(variables: Sequence[Any], labels: Sequence[str], choose: Chooser, prompt: str) -> Any:
     index = choose(prompt, list(labels))
     if index is None:
         raise Cancelled()
@@ -502,20 +599,45 @@ def _pick(variables: Sequence[Any], labels: Sequence[str], choose: Chooser, prom
     return variables[index]
 
 
-def line_target(instr: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[Any, Any, BuiltTree]:
+def _pick(variables: Sequence[Any], labels: Sequence[str], choose: Optional[Chooser], prompt: str) -> Any:
+    """The variable picked with ``choose``, or a :class:`Choice` to ask later when ``choose`` is None."""
+    if choose is None:
+        return Choice(tuple(variables), tuple(labels), prompt)
+    return _ask(variables, labels, choose, prompt)
+
+
+def _switch_of(instr: Any) -> Any:
+    """The ``HLIL_SWITCH`` instruction a ``case`` line belongs to, found through ``parent`` (None when not found)."""
+    current = instr
+    for _ in range(_MAX_PARENT_STEPS):
+        current = _safe(lambda node=current: node.parent)
+        if current is None:
+            return None
+        if _enum_name(_safe(lambda node=current: node.operation)) == "HLIL_SWITCH":
+            return current
+    return None
+
+
+def line_target(
+    instr: Any, choose: Optional[Chooser], cursor_var: Any = None, *, should_stop: StopCheck = None
+) -> Tuple[Any, Any, BuiltTree]:
     """``(function, variable, function tree)`` for the HLIL line ``instr``.
 
     The variable under the cursor wins when the UI reports one of this function's
     variables; otherwise the variables the line is about (see
     :func:`~.core.extract.line_candidates`) are used, with a prompt when there are
-    several.
+    several.  Without ``choose`` (None), the variable is then a :class:`Choice` to ask
+    later.  ``should_stop`` can end the reading of the function early.
+
+    For a ``case`` line, the switch it belongs to is found through ``parent``; only
+    when that fails is the whole function read again (in the line's IL form).
     """
     func = _instruction_function(instr)
     if func is None:
         raise ActionError("the line does not belong to a function")
     variables = function_variables(func)
     by_identity = {var_identity(var): var for var in variables}
-    tree = function_tree(func)
+    tree = function_tree(func, should_stop=should_stop)
     cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
     if cursor is not None:
         return func, cursor, tree
@@ -524,8 +646,12 @@ def line_target(instr: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[An
         raise ActionError("the line cannot be read")
     context = None
     if line.root.op == "CASE":
-        same_form = _safe(lambda: instr.function.root)
-        context = build_il_tree(same_form).root if same_form is not None else None
+        switch = _switch_of(instr)
+        if switch is not None:
+            context = build_il_tree(switch, should_stop=should_stop).root
+        else:
+            same_form = _safe(lambda: instr.function.root)
+            context = build_il_tree(same_form, should_stop=should_stop).root if same_form is not None else None
     identities = line_candidates(line.root, context)
     found = [by_identity[identity] for identity in identities if identity in by_identity]
     if not found:
@@ -540,9 +666,15 @@ def line_target(instr: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[An
     return func, _pick(found, labels, choose, "Forge an enumeration from which variable on this line?"), tree
 
 
-def function_target(func: Any, choose: Chooser, cursor_var: Any = None) -> Tuple[Any, BuiltTree]:
-    """``(variable, function tree)``: the variable under the cursor, or one picked from the ranked candidates."""
-    tree = function_tree(func)
+def function_target(
+    func: Any, choose: Optional[Chooser], cursor_var: Any = None, *, should_stop: StopCheck = None
+) -> Tuple[Any, BuiltTree]:
+    """``(variable, function tree)``: the variable under the cursor, or one picked from the ranked candidates.
+
+    Without ``choose`` (None), a needed prompt is returned as a :class:`Choice` to ask
+    later.  ``should_stop`` can end the reading of the function early.
+    """
+    tree = function_tree(func, should_stop=should_stop)
     variables = function_variables(func)
     by_identity = {var_identity(var): var for var in variables}
     cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
@@ -634,8 +766,10 @@ class ForgeSession:
         return tuple(notes)
 
 
-def start_session(bv: Any, func: Any, var: Any, tree: BuiltTree, *, follow_copies: bool = True) -> ForgeSession:
-    """Collect the evidence for ``var`` from ``tree`` and read the file's types."""
+def start_session(
+    bv: Any, func: Any, var: Any, tree: BuiltTree, *, follow_copies: bool = True, types: Optional[ViewTypes] = None
+) -> ForgeSession:
+    """Collect the evidence for ``var`` from ``tree``, and read the file's types unless ``types`` were read already."""
     info = variable_info(bv, func, var)
     name = function_name(func)
     collection = collect_observations(tree.root, info.identity, follow_copies=follow_copies)
@@ -643,7 +777,7 @@ def start_session(bv: Any, func: Any, var: Any, tree: BuiltTree, *, follow_copie
         raise ActionError(
             f"no constant is switched on, compared with, bit-tested against or assigned to {info.name} in {name}"
         )
-    return ForgeSession(bv, func, info, collection, view_types(bv), name, tree.truncated)
+    return ForgeSession(bv, func, info, collection, types if types is not None else view_types(bv), name, tree.truncated)
 
 
 # ------------------------------------------------------------------- apply
@@ -686,7 +820,14 @@ def _core_value(value: int) -> int:
 
 
 def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
-    """Define (or extend) the enumeration and retype the variable, as one undo step."""
+    """Define (or extend) the enumeration and retype the variable, as one undo step.
+
+    The type is looked up again first: the names checked when the proposal was made
+    come from a snapshot of the file's types, which may be incomplete (a file with very
+    many types) or out of date (types added while the preview was open).  A new
+    enumeration never replaces an existing type, and only an enumeration is replaced
+    or extended.
+    """
     bv, func, info = session.bv, session.func, session.info
     retype = decision.retype and info.enum_name != decision.name
     type_name = session.types.type_name(decision.name)
@@ -702,6 +843,11 @@ def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
                         builder.append(name, _core_value(value))
                     bv.define_user_type(type_name, builder)
             else:
+                current = bv.get_type_by_name(type_name)
+                if decision.mode == MODE_CREATE and current is not None:
+                    raise ActionError(f"a type named {decision.name} already exists; choose another name")
+                if decision.mode == MODE_REPLACE and _type_class(current) != "EnumerationTypeClass":
+                    raise ActionError(f"{decision.name} is no longer an enumeration")
                 members = [(name, _core_value(value)) for name, value in decision.members]
                 enumeration = bn.Type.enumeration(members=members, width=decision.width, sign=decision.signed)
                 bv.define_user_type(type_name, enumeration)

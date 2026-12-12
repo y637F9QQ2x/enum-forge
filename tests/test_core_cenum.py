@@ -260,6 +260,21 @@ def test_identifiers_are_at_most_255_characters():
         parse_c_enum("enum e { " + "A" * 256 + " };")
 
 
+def test_number_length_is_checked_before_conversion():
+    # A literal with more than 64 significant digits cannot fit in 64 bits in any base, so it
+    # is refused before int() converts it (which is slow for huge decimal literals).
+    with pytest.raises(ParseError, match="does not fit in 64 bits"):
+        parse_c_enum("enum e { A = " + "9" * 100_000 + " };")
+    assert parse_c_enum("enum e { A = 0x" + "0" * 500 + "1 };").members == (("A", 1),)
+    assert parse_c_enum("enum e { A = " + "0" * 500 + "7 };").members == (("A", 7),)  # C octal
+    assert parse_c_enum("enum e { A = 0b" + "1" * 64 + " };").members == (("A", (1 << 64) - 1),)
+    with pytest.raises(ParseError, match="does not fit in 64 bits"):
+        parse_c_enum("enum e { A = 0b1" + "0" * 64 + " };")
+    assert parse_c_enum("enum e { A = " + "1" * 20 + " };").members == (("A", int("1" * 20)),)
+    with pytest.raises(ParseError, match="does not fit in 64 bits"):
+        parse_c_enum("enum e { A = 18446744073709551616 };")
+
+
 def test_error_messages_quote_at_most_a_short_piece_of_the_text():
     for text in (
         "enum e { A = " + "9" * 5000 + " };",

@@ -9,8 +9,9 @@ from scenarios import DISPATCH, dispatch
 
 from enum_forge import bn_adapter as adapter
 from enum_forge.core.forge import MODE_APPEND, MODE_CREATE, MODE_REPLACE, Decision
-from enum_forge.core.iltree import TreeLimits
-from enum_forge.core.model import KIND_BIT_CLEAR, KIND_BIT_SET, KIND_BIT_TEST, KIND_CASE, KIND_EQUAL, VarRef
+from enum_forge.core.iltree import POLL_INTERVAL, TreeLimits
+from enum_forge.core.merge import merge_members
+from enum_forge.core.model import KIND_BIT_CLEAR, KIND_BIT_SET, KIND_BIT_TEST, KIND_CASE, KIND_EQUAL, EnumMember, VarRef
 
 
 def never(prompt, labels):
@@ -84,7 +85,33 @@ def test_describe_hlil_skips_malformed_operands():
         bn.HighLevelILOperation.HLIL_CMP_E, [("left",), (3, "x", "int"), "junk", ("right", True, "bool"), ("offset", 5, "int")], 1, 0
     )
     info = adapter.describe_hlil(node)
-    assert info.children == () and info.constant is None
+    assert info.children == () and info.constant is None and not info.truncated
+
+
+def test_a_cut_list_operand_marks_the_tree_truncated(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_LIST_OPERAND", 4)
+    program = dispatch()
+    h = HLIL(program.func)
+    four = h.block(*[h.cmp_e(h.var(program.cmd), h.const(n)) for n in range(4)])
+    assert not adapter.describe_hlil(four).truncated and not adapter.build_il_tree(four).truncated
+    h.install(h.block(*[h.cmp_e(h.var(program.cmd), h.const(n)) for n in range(5)]))
+    block = program.func.hlil.root
+    info = adapter.describe_hlil(block)
+    assert info.truncated and len(info.children) == 4  # the fifth statement is not read
+    tree = adapter.function_tree(program.func)
+    assert tree.truncated and len(tree.root.children) == 4
+    session = adapter.start_session(program.bv, program.func, program.cmd, tree)
+    assert "Note: the function is very large; only part of it was read." in session.context_notes()
+    assert [o.value for o in session.collection.observations] == [0, 1, 2, 3]
+
+
+def test_a_cut_operand_list_marks_the_node_truncated(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_OPERANDS", 1)
+    program = dispatch()
+    h = HLIL(program.func)
+    info = adapter.describe_hlil(h.cmp_e(h.var(program.cmd), h.const(1)))
+    assert info.truncated and [role for role, _ in info.children] == ["left"]
+    assert not adapter.describe_hlil(h.const(1)).truncated
 
 
 def test_function_tree_prefers_ssa():
@@ -214,10 +241,41 @@ def test_named_references_chain_and_cycles():
 def test_existing_enum():
     enumeration = bn.Type.enumeration(members=[("A", None), ("B", 5), ("C", None), ("", 9), ("D\nE", 1)], width=2, sign=True)
     existing = adapter.existing_enum("e", enumeration)
-    assert existing.width == 2 and existing.signed and existing.members == (("A", None), ("B", 5), ("C", None))
+    # The implicit values are resolved as Binary Ninja numbers them (the same enumeration).
+    assert existing.width == 2 and existing.signed and existing.members == (("A", 0), ("B", 5), ("C", 6))
     assert adapter.existing_enum("i", bn.Type.int(4)) is None
     odd = bn.Type.enumeration(members=[("A", 1)], width=3)
     assert adapter.existing_enum("odd", odd) is None
+
+
+def test_skipped_members_keep_the_implicit_numbering():
+    enumeration = bn.Type.enumeration(members=[("A", None), ("bad\nname", None), ("B", None)], width=4)
+    existing = adapter.existing_enum("e", enumeration)
+    assert existing.members == (("A", 0), ("B", 2))  # B is 2, as in Binary Ninja, not 1
+    merged = merge_members(existing, [EnumMember("E_0x1", 1, 1), EnumMember("E_0x2", 2, 1)])
+    assert merged.kept == (("B", "E_0x2"),)
+    assert [(m.name, m.value) for m in merged.additions] == [("E_0x1", 1)]
+
+
+def test_an_unreadable_member_value_rules_the_enumeration_out():
+    class Unreadable:
+        name = "X"
+        value = _Raises()
+
+    class Odd(bn.EnumerationType):
+        members = property(lambda self: [bn.EnumerationMember("A", 1), Unreadable(), bn.EnumerationMember("B", None)])
+
+    assert adapter.existing_enum("e", Odd([], 4)) is None
+
+    class NotANumber(bn.EnumerationType):
+        members = property(lambda self: [bn.EnumerationMember("A", "1")])
+
+    assert adapter.existing_enum("e", NotANumber([], 4)) is None
+
+    class Overflowing(bn.EnumerationType):
+        members = property(lambda self: [bn.EnumerationMember("A", (1 << 64) - 1), bn.EnumerationMember("B", None)])
+
+    assert adapter.existing_enum("e", Overflowing([], 8)) is None  # B would be 2**64
 
 
 def test_view_types():
@@ -237,6 +295,10 @@ def test_view_types():
 
 def test_view_types_survives_a_failing_iteration():
     class Failing:
+        def __iter__(self):  # like the real TypeMapping: (name, type) pairs, one at a time
+            yield "A_t", bn.Type.int(4)
+            raise RuntimeError("core")
+
         def items(self):
             def generate():
                 yield "A_t", bn.Type.int(4)
@@ -254,6 +316,41 @@ def test_view_types_survives_a_failing_iteration():
         types = {"": bn.Type.int(4)}
 
     assert adapter.view_types(Unnamed()).other_types == frozenset()
+
+
+def test_view_types_reads_the_types_one_at_a_time():
+    program = dispatch()
+    for n in range(10):
+        program.bv.define_user_type(f"T{n}_t", bn.Type.int(4))
+    program.bv.type_objects_built = 0
+    limited = adapter.view_types(program.bv, limit=3)
+    assert limited.truncated and len(limited.other_types) == 3
+    assert program.bv.type_objects_built <= 4  # not every type of the file
+    program.bv.type_objects_built = 0
+    complete = adapter.view_types(program.bv)
+    assert not complete.truncated and len(complete.other_types) == 10 and program.bv.type_objects_built == 10
+    assert len(program.bv.types) == 10 and "T0_t" in program.bv.types and "nothing" not in program.bv.types
+    assert [str(name) for name in program.bv.types.keys()][:2] == ["T0_t", "T1_t"]
+
+
+def test_view_types_stops_when_asked():
+    program = dispatch()
+    for n in range(POLL_INTERVAL + 5):
+        program.bv.define_user_type(f"T{n}_t", bn.Type.int(4))
+    asked = []
+
+    def stop():
+        asked.append(True)
+        return True
+
+    stopped = adapter.view_types(program.bv, should_stop=stop)
+    assert stopped.truncated and len(stopped.other_types) == POLL_INTERVAL - 1 and asked == [True]
+    assert not adapter.view_types(program.bv, should_stop=lambda: False).truncated
+
+    def broken():
+        raise RuntimeError("cancelled?")
+
+    assert adapter.view_types(program.bv, should_stop=broken).truncated  # a failing check counts as a stop
 
 
 # ------------------------------------------------------------------ targets
@@ -321,9 +418,59 @@ def test_line_target_errors():
 def test_line_target_for_a_case_line_without_a_function_root():
     program = dispatch()
     case = program.statements[0].cases[0]
+    case.parent = None  # no switch found through parent: the function's root is the fallback
     program.hlil._root = None
     with pytest.raises(adapter.ActionError, match="no variable"):
         adapter.line_target(case, never)
+
+
+def test_a_case_line_finds_its_switch_through_parent():
+    program = dispatch()
+    switch = program.statements[0]
+    case = switch.cases[1]
+    assert case.parent is switch and switch.parent is program.hlil.root
+    program.hlil.root_reads = 0
+    _, var, _ = adapter.line_target(case, never)
+    assert var == program.cmd and program.hlil.root_reads == 0  # the whole function is not read a second time
+    program.hlil._root = None  # not needed either
+    assert adapter.line_target(case, never)[1] == program.cmd
+
+
+def test_a_case_line_with_an_odd_parent_chain_falls_back_to_the_function_root():
+    program = dispatch()
+    case = program.statements[0].cases[1]
+    h = HLIL(program.func)
+    looping = h.nop()
+    looping.parent = looping  # never reaches a switch: the walk stops after a bounded number of steps
+    case.parent = looping
+    program.hlil.root_reads = 0
+    assert adapter.line_target(case, never)[1] == program.cmd and program.hlil.root_reads == 1
+
+
+def test_targets_without_a_chooser_return_the_choice():
+    program = dispatch()
+    _, choice, _ = adapter.line_target(program.statements[2], None)
+    assert isinstance(choice, adapter.Choice) and choice.prompt == "Forge an enumeration from which variable on this line?"
+    assert choice.labels == ("rax_1 (int32_t): 1 value; comparison", "arg1 (uint32_t): 5 values; switch case x4, comparison")
+    assert choice.pick(Chooser(1)) == program.cmd
+    with pytest.raises(adapter.Cancelled):
+        choice.pick(Chooser(None))
+    picked, _ = adapter.function_target(program.func, None)
+    assert isinstance(picked, adapter.Choice) and picked.variables[0] == program.cmd
+    assert picked.pick(Chooser(0)) == program.cmd
+    _, decided, _ = adapter.line_target(program.statements[0], None)
+    assert decided == program.cmd  # no prompt needed: the variable itself
+
+
+def test_reading_a_function_can_be_stopped():
+    program = dispatch()
+    h = HLIL(program.func)
+    h.install(h.block(*[h.cmp_e(h.var(program.cmd), h.const(n)) for n in range(POLL_INTERVAL)]))
+    stopped = adapter.function_tree(program.func, should_stop=lambda: True)
+    assert stopped.truncated and stopped.root.op == "BLOCK" and stopped.nodes == POLL_INTERVAL
+    assert not adapter.function_tree(program.func, should_stop=lambda: False).truncated
+    var, tree = adapter.function_target(program.func, never, bn.CoreVariable(1, 0, 1), should_stop=lambda: True)
+    assert var == program.cmd and tree.truncated
 
 
 def test_function_target():
@@ -535,6 +682,40 @@ def test_append_to_a_type_that_changed_meanwhile():
     program.bv.define_user_type("cmd_t", bn.Type.int(4))
     with pytest.raises(adapter.ActionError, match="no longer an enumeration"):
         adapter.apply_decision(session, decision)
+
+
+def test_create_never_replaces_a_type_the_snapshot_missed():
+    program = dispatch()
+    program.bv.define_user_type("HANDLE", bn.Type.int(8))
+    session = _session(program)
+    session.types = adapter.ViewTypes({}, frozenset(), frozenset(), True)  # a truncated snapshot without HANDLE
+    depth = program.bv.undo_depth
+    decision = Decision(MODE_CREATE, "HANDLE", 4, False, (("A", 0),), (("A", 0),))
+    with pytest.raises(adapter.ActionError, match="a type named HANDLE already exists; choose another name"):
+        adapter.apply_decision(session, decision)
+    handle = program.bv.get_type_by_name("HANDLE")
+    assert handle.type_class == bn.TypeClass.IntegerTypeClass and handle.width == 8
+    assert str(program.cmd.type) == "uint32_t" and program.bv.undo_depth == depth
+    assert program.bv.analysis_updates == 0
+
+
+def test_replace_of_a_type_that_is_no_longer_an_enumeration():
+    program = dispatch()
+    program.bv.define_user_type("cmd_t", bn.Type.enumeration(members=[("OLD", 0)], width=4))
+    session = _session(program)
+    decision = session.decision_from_text("enum cmd_t : uint8_t { NEW = 1 };", fallback_name="x", width=4, signed=False, retype=True)
+    assert decision.mode == MODE_REPLACE
+    program.bv.define_user_type("cmd_t", bn.Type.int(4))
+    depth = program.bv.undo_depth
+    with pytest.raises(adapter.ActionError, match="cmd_t is no longer an enumeration"):
+        adapter.apply_decision(session, decision)
+    current = program.bv.get_type_by_name("cmd_t")
+    assert current.type_class == bn.TypeClass.IntegerTypeClass and current.width == 4
+    assert str(program.cmd.type) == "uint32_t" and program.bv.undo_depth == depth
+    program.bv.undefine_user_type("cmd_t")  # gone altogether: not replaced either
+    with pytest.raises(adapter.ActionError, match="cmd_t is no longer an enumeration"):
+        adapter.apply_decision(session, decision)
+    assert program.bv.get_type_by_name("cmd_t") is None
 
 
 def test_undo_group_fallbacks():

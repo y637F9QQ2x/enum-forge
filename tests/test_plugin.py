@@ -415,15 +415,112 @@ def test_the_cursor_of_another_view_is_ignored():
 # ------------------------------------------------------- background HLIL
 
 
+GENERATING = "Enum Forge: generating the High Level IL of dispatch"
+READING = "Enum Forge: reading the High Level IL of dispatch"
+
+
 def test_missing_hlil_is_generated_in_a_background_task():
     program = dispatch(ready=False)
     bn.queue_answers("get_choice_input", 1)
     bn.queue_answers("get_form_input", True)
     plugin.forge_for_function(program.bv, program.func)
     (task,) = bn.BackgroundTaskThread.started
-    assert task.progress == "Enum Forge: generating the High Level IL of dispatch" and task.finished
+    assert task.progress_texts[0] == GENERATING and task.progress_texts[-1] == READING
+    assert task.can_cancel is True and task.finished and not task.cancelled
     assert len(bn.main_thread_calls) == 1 and program.func.hlil_requests >= 1
     assert str(program.flags.type) == "enum flags_t"
+
+
+def test_the_evidence_is_read_in_a_cancellable_task_that_ends_before_the_preview():
+    program = dispatch()  # High Level IL ready: the reading still runs in the task
+    finished_at_preview = []
+
+    def answer(fields):
+        finished_at_preview.append([task.finished for task in bn.BackgroundTaskThread.started])
+        return True
+
+    bn.queue_answers("get_form_input", answer)
+    plugin.forge_from_line(program.bv, program.statements[0])
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel is True and finished_at_preview == [[True]]
+    assert task.progress_texts[-1] == READING and len(bn.main_thread_calls) == 1
+    assert str(program.cmd.type) == "enum dispatch_arg1_t" and not bn.message_boxes
+
+
+def test_the_choice_of_variable_is_asked_after_the_task_finished(monkeypatch):
+    program = dispatch()
+    finished_at_choice = []
+
+    def choose(prompt, title, choices):
+        finished_at_choice.append(bn.BackgroundTaskThread.started[0].finished)
+        return 0
+
+    monkeypatch.setattr(bn, "get_choice_input", choose)
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_for_function(program.bv, program.func)
+    assert finished_at_choice == [True] and len(bn.main_thread_calls) == 1  # choice and preview: one main-thread call
+    assert str(program.cmd.type) == "enum dispatch_arg1_t"
+
+
+def test_a_task_cancelled_after_generating_the_hlil_changes_nothing(monkeypatch):
+    program = dispatch(ready=False)
+    generate = adapter.hlil_of
+
+    def generate_then_cancel(func, **kwargs):
+        hlil = generate(func, **kwargs)
+        bn.BackgroundTaskThread.started[-1].cancel()  # the user presses Cancel meanwhile
+        return hlil
+
+    monkeypatch.setattr(adapter, "hlil_of", generate_then_cancel)
+    bn.queue_answers("get_choice_input", 1)
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_for_function(program.bv, program.func)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.finished and READING not in task.progress_texts
+    assert not bn.forms and not bn.message_boxes and not bn.main_thread_calls
+    assert not [call for call in bn.interaction_calls if call[0] == "get_choice_input"]
+    assert program.bv.get_type_by_name("flags_t") is None and str(program.flags.type) == "uint32_t"
+    assert program.bv.undo_depth == 0 and not bn.logs("warn") and not bn.logs("error")
+
+
+def test_a_cancel_while_reading_is_not_reported_even_when_the_cut_reading_fails(monkeypatch):
+    program = dispatch()
+
+    def failing_reading(func, choose, cursor_var=None, *, should_stop=None):
+        bn.BackgroundTaskThread.started[-1].cancel()
+        assert should_stop() is True  # the task's check sees the cancel
+        raise adapter.ActionError("no variable of dispatch is switched on")  # what a cut-short tree may give
+
+    monkeypatch.setattr(adapter, "function_target", failing_reading)
+    plugin.forge_for_function(program.bv, program.func)
+    assert not bn.message_boxes and not bn.logs("warn") and not bn.main_thread_calls and not bn.forms
+
+
+def test_a_reading_that_completes_after_a_cancel_shows_nothing(monkeypatch):
+    program = dispatch()
+
+    def completed_reading(func, choose, cursor_var=None, *, should_stop=None):
+        bn.BackgroundTaskThread.started[-1].cancel()
+        return program.cmd, adapter.function_tree(func, should_stop=should_stop)
+
+    monkeypatch.setattr(adapter, "function_target", completed_reading)
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_for_function(program.bv, program.func)
+    assert not bn.message_boxes and not bn.main_thread_calls and not bn.forms
+    assert program.bv.get_type_by_name("dispatch_arg1_t") is None and str(program.cmd.type) == "uint32_t"
+
+
+def test_a_reading_that_fails_without_a_cancel_is_reported(monkeypatch):
+    program = dispatch()
+
+    def failing_reading(func, choose, cursor_var=None, *, should_stop=None):
+        assert should_stop() is False
+        raise adapter.ActionError("the High Level IL of dispatch cannot be read")
+
+    monkeypatch.setattr(adapter, "function_target", failing_reading)
+    plugin.forge_for_function(program.bv, program.func)
+    assert bn.message_boxes[-1]["text"] == "the High Level IL of dispatch cannot be read"
+    assert bn.BackgroundTaskThread.started[0].finished and not bn.main_thread_calls
 
 
 def test_hlil_that_cannot_be_generated_is_reported():
