@@ -473,6 +473,27 @@ def test_reading_a_function_can_be_stopped():
     assert var == program.cmd and tree.truncated
 
 
+def test_reading_the_line_can_be_stopped(monkeypatch):
+    program = dispatch()
+    h = HLIL(program.func)
+    body = h.block(*[h.cmp_e(h.var(program.flags), h.const(n)) for n in range(4 * POLL_INTERVAL)])
+    line = h.if_(h.cmp_e(h.var(program.cmd), h.const(7)), body)
+    h.install(h.block(line))
+    built = []
+    build = adapter.build_tree
+
+    def recording(root, *args, **kwargs):
+        tree = build(root, *args, **kwargs)
+        built.append((root, tree))
+        return tree
+
+    monkeypatch.setattr(adapter, "build_tree", recording)
+    _, var, _ = adapter.line_target(line, never, should_stop=lambda: True)
+    (line_tree,) = [tree for root, tree in built if root is line]
+    assert var == program.cmd
+    assert line_tree.truncated and line_tree.nodes <= POLL_INTERVAL  # the cancel also ends the reading of the line
+
+
 def test_function_target():
     program = dispatch()
     var, tree = adapter.function_target(program.func, never, bn.CoreVariable(0, 0, -0x18))
@@ -625,6 +646,49 @@ def test_append_with_nothing_new_still_retypes():
     assert decision.mode == MODE_APPEND and decision.additions == ()
     result = adapter.apply_decision(session, decision)
     assert result.retyped and result.added == 0 and str(program.cmd.type) == "enum all_t"
+
+
+def test_append_merges_again_into_the_enumeration_as_it_is_now():
+    program = dispatch()
+    program.bv.define_user_type("cmd_t", bn.Type.enumeration(members=[("OLD", 0)], width=4))
+    first, second = _session(program), _session(program)  # two previews of the same snapshot
+    earlier = first.propose(enum_name="cmd_t").decision()
+    later = second.propose(enum_name="cmd_t").decision()
+    assert later.mode == MODE_APPEND and later.additions == earlier.additions
+    adapter.apply_decision(first, earlier)
+    expected = list(program.bv.get_type_by_name("cmd_t")._members)
+    depth = program.bv.undo_depth
+    result = adapter.apply_decision(second, later)
+    assert program.bv.get_type_by_name("cmd_t")._members == expected  # nothing appended twice
+    assert result.added == 0 and program.bv.undo_depth == depth + 1
+
+
+def test_append_renames_an_addition_whose_name_was_taken_meanwhile():
+    program = dispatch()
+    program.bv.define_user_type("cmd_t", bn.Type.enumeration(members=[("OLD", 0)], width=4))
+    session = _session(program)
+    decision = session.propose(enum_name="cmd_t").decision()
+    (name, value), *_ = decision.additions
+    program.bv.define_user_type("cmd_t", bn.Type.enumeration(members=[("OLD", 0), (name, 0x55)], width=4))
+    result = adapter.apply_decision(session, decision)
+    members = program.bv.get_type_by_name("cmd_t")._members
+    names = [n for n, _ in members]
+    assert len(names) == len(set(names)) and (name, 0x55) in members
+    assert len([v for _, v in members if v == value]) == 1 and result.added == len(decision.additions)
+
+
+def test_append_refuses_an_enumeration_whose_members_can_no_longer_be_read(monkeypatch):
+    program = dispatch()
+    program.bv.define_user_type("cmd_t", bn.Type.enumeration(members=[("OLD", 0)], width=4))
+    session = _session(program)
+    decision = session.propose(enum_name="cmd_t").decision()
+
+    class Unreadable(bn.EnumerationType):
+        members = property(lambda self: [bn.EnumerationMember("A", "1")])
+
+    monkeypatch.setattr(program.bv, "get_type_by_name", lambda name: Unreadable([], 4))
+    with pytest.raises(adapter.ActionError, match="members of cmd_t can no longer be read"):
+        adapter.apply_decision(session, decision)
 
 
 def test_replace_defines_the_edited_enumeration():

@@ -44,8 +44,8 @@ from .core.forge import (
     summarize_ignored,
 )
 from .core.iltree import POLL_INTERVAL, BuiltTree, NodeInfo, TreeLimits, build_tree
-from .core.merge import ExistingEnum
-from .core.model import MAX_NAME_LENGTH, VarIdentity, VarRef, describe_kinds, is_identity, is_int, is_value
+from .core.merge import ExistingEnum, merge_members
+from .core.model import MAX_NAME_LENGTH, EnumMember, VarIdentity, VarRef, describe_kinds, is_identity, is_int, is_value
 from .core.naming import is_auto_name
 
 __all__ = [
@@ -641,7 +641,7 @@ def line_target(
     cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
     if cursor is not None:
         return func, cursor, tree
-    line = build_il_tree(instr)
+    line = build_il_tree(instr, should_stop=should_stop)
     if line.root is None:
         raise ActionError("the line cannot be read")
     context = None
@@ -819,6 +819,22 @@ def _core_value(value: int) -> int:
     return value & _U64
 
 
+def _fresh_additions(session: ForgeSession, decision: Decision, current: Any) -> Tuple[Tuple[str, int], ...]:
+    """``decision.additions`` merged again into the enumeration as it is now.
+
+    The additions were merged into a snapshot of the enumeration; members added since
+    (by another preview applied meanwhile, or a script) are not appended a second time,
+    and an addition whose name was taken meanwhile is renamed.
+    """
+    fresh = existing_enum(decision.name, current)
+    if fresh is None:
+        raise ActionError(f"the members of {decision.name} can no longer be read")
+    proposed = [EnumMember(name, value) for name, value in decision.additions]
+    taken = frozenset(session.types.member_names) - fresh.names
+    merged = merge_members(fresh, proposed, taken=taken)
+    return tuple((member.name, member.value) for member in merged.additions)
+
+
 def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
     """Define (or extend) the enumeration and retype the variable, as one undo step.
 
@@ -831,6 +847,7 @@ def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
     bv, func, info = session.bv, session.func, session.info
     retype = decision.retype and info.enum_name != decision.name
     type_name = session.types.type_name(decision.name)
+    added = len(decision.additions)
     try:
         with undo_group(bv):
             if decision.mode == MODE_APPEND:
@@ -838,10 +855,13 @@ def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
                     current = bv.get_type_by_name(type_name)
                     if _type_class(current) != "EnumerationTypeClass":
                         raise ActionError(f"{decision.name} is no longer an enumeration")
-                    builder = current.mutable_copy()
-                    for name, value in decision.additions:
-                        builder.append(name, _core_value(value))
-                    bv.define_user_type(type_name, builder)
+                    additions = _fresh_additions(session, decision, current)
+                    added = len(additions)
+                    if additions:
+                        builder = current.mutable_copy()
+                        for name, value in additions:
+                            builder.append(name, _core_value(value))
+                        bv.define_user_type(type_name, builder)
             else:
                 current = bv.get_type_by_name(type_name)
                 if decision.mode == MODE_CREATE and current is not None:
@@ -868,7 +888,7 @@ def apply_decision(session: ForgeSession, decision: Decision) -> ApplyResult:
         decision.name,
         decision.mode,
         len(decision.members),
-        len(decision.additions),
+        added,
         retype,
         info.name,
     )
