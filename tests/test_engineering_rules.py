@@ -300,7 +300,7 @@ def test_text_files_are_utf8_lf_without_bom():
                 raw.decode("utf-8")
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic")
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic")
 """Spelled in pieces so that this file does not match itself."""
 
 
