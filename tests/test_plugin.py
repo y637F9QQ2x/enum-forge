@@ -8,6 +8,8 @@ from scenarios import dispatch
 
 from enum_forge import bn_adapter as adapter
 from enum_forge import plugin
+from enum_forge.core.extract import Collection
+from enum_forge.core.iltree import POLL_INTERVAL
 
 NAME = "Enumeration name:"
 PREFIX = "Member prefix:"
@@ -348,6 +350,15 @@ def test_headless_runs_apply_directly():
     assert program.bv.get_type_by_name("dispatch_arg1_t") is not None and not ui.status_messages
 
 
+def test_headless_runs_ask_the_choice_and_apply_directly():
+    bn.set_ui_enabled(False)
+    program = dispatch()
+    bn.queue_answers("get_choice_input", 1)
+    plugin.forge_for_function(program.bv, program.func)
+    assert not bn.BackgroundTaskThread.started and not bn.main_thread_calls and not bn.forms
+    assert str(program.flags.type) == "enum flags_t"
+
+
 def test_headless_failures_are_logged_without_dialogs():
     bn.set_ui_enabled(False)
     program = dispatch()
@@ -417,6 +428,11 @@ def test_the_cursor_of_another_view_is_ignored():
 
 GENERATING = "Enum Forge: generating the High Level IL of dispatch"
 READING = "Enum Forge: reading the High Level IL of dispatch"
+CHOOSING = "Enum Forge: choosing a variable of dispatch"
+
+
+def collecting(name):
+    return f"Enum Forge: collecting the evidence for {name} in dispatch"
 
 
 def test_missing_hlil_is_generated_in_a_background_task():
@@ -425,9 +441,9 @@ def test_missing_hlil_is_generated_in_a_background_task():
     bn.queue_answers("get_form_input", True)
     plugin.forge_for_function(program.bv, program.func)
     (task,) = bn.BackgroundTaskThread.started
-    assert task.progress_texts[0] == GENERATING and task.progress_texts[-1] == READING
+    assert task.progress_texts == [GENERATING, GENERATING, READING, CHOOSING, collecting("flags")]
     assert task.can_cancel is True and task.finished and not task.cancelled
-    assert len(bn.main_thread_calls) == 1 and program.func.hlil_requests >= 1
+    assert len(bn.main_thread_calls) == 2 and program.func.hlil_requests >= 1  # the choice, then the preview
     assert str(program.flags.type) == "enum flags_t"
 
 
@@ -443,23 +459,141 @@ def test_the_evidence_is_read_in_a_cancellable_task_that_ends_before_the_preview
     plugin.forge_from_line(program.bv, program.statements[0])
     (task,) = bn.BackgroundTaskThread.started
     assert task.can_cancel is True and finished_at_preview == [[True]]
-    assert task.progress_texts[-1] == READING and len(bn.main_thread_calls) == 1
+    assert task.progress_texts[-2:] == [READING, collecting("arg1")]  # no choice needed on a switch line
+    assert len(bn.main_thread_calls) == 1  # the preview only
     assert str(program.cmd.type) == "enum dispatch_arg1_t" and not bn.message_boxes
 
 
-def test_the_choice_of_variable_is_asked_after_the_task_finished(monkeypatch):
+def _record_main_thread(monkeypatch):
+    """Run main-thread callbacks as the fake does, recording in the returned list whether one is running."""
+    running = []
+
+    def execute_and_wait(func):
+        bn.main_thread_calls.append(func)
+        running.append(True)
+        try:
+            func()
+        finally:
+            running.pop()
+
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", execute_and_wait)
+    return running
+
+
+def test_only_the_prompts_run_on_the_main_thread(monkeypatch):
+    """The whole-function evidence walk stays in the cancellable task, also after a choice of variable."""
     program = dispatch()
-    finished_at_choice = []
+    on_main = _record_main_thread(monkeypatch)
+    events = []
+    collect = adapter.collect_observations
+
+    def collecting_observations(*args, **kwargs):
+        task = bn.BackgroundTaskThread.started[0]
+        events.append(("collect", bool(on_main), task.finished, task.progress, callable(kwargs.get("should_stop"))))
+        return collect(*args, **kwargs)
 
     def choose(prompt, title, choices):
-        finished_at_choice.append(bn.BackgroundTaskThread.started[0].finished)
+        task = bn.BackgroundTaskThread.started[0]
+        events.append(("choice", bool(on_main), task.finished, task.progress))
+        return 0
+
+    def preview(fields):
+        events.append(("preview", bool(on_main), bn.BackgroundTaskThread.started[0].finished))
+        return True
+
+    monkeypatch.setattr(adapter, "collect_observations", collecting_observations)
+    monkeypatch.setattr(bn, "get_choice_input", choose)
+    bn.queue_answers("get_form_input", preview)
+    plugin.forge_for_function(program.bv, program.func)
+    assert events == [
+        ("choice", True, False, CHOOSING),  # the task waits for the choice, still cancellable
+        ("collect", False, False, collecting("arg1"), True),  # in the task, polling for a cancel
+        ("preview", True, True),  # the task has left the status bar
+    ]
+    assert len(bn.main_thread_calls) == 2  # the choice and the preview are separate main-thread calls
+    assert str(program.cmd.type) == "enum dispatch_arg1_t" and not bn.message_boxes
+
+
+def test_the_evidence_for_a_variable_of_a_line_is_collected_in_the_task(monkeypatch):
+    program = dispatch()
+    on_main = _record_main_thread(monkeypatch)
+    collected_on_main = []
+    collect = adapter.collect_observations
+
+    def collecting_observations(*args, **kwargs):
+        collected_on_main.append(bool(on_main))
+        return collect(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "collect_observations", collecting_observations)
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_from_line(program.bv, program.statements[0])
+    assert collected_on_main == [False] and len(bn.main_thread_calls) == 1
+    assert str(program.cmd.type) == "enum dispatch_arg1_t"
+
+
+def test_a_cancel_while_the_list_is_open_collects_no_evidence(monkeypatch):
+    program = dispatch()
+    collected = []
+    monkeypatch.setattr(adapter, "collect_observations", lambda *args, **kwargs: collected.append(args))
+
+    def choose(prompt, title, choices):
+        bn.BackgroundTaskThread.started[-1].cancel()  # Cancel pressed in the status bar meanwhile
         return 0
 
     monkeypatch.setattr(bn, "get_choice_input", choose)
+    plugin.forge_for_function(program.bv, program.func)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.finished and not collected
+    assert not bn.forms and not bn.message_boxes and len(bn.main_thread_calls) == 1
+    assert program.bv.undo_depth == 0 and not bn.logs("warn") and not bn.logs("error")
+
+
+def test_dismissing_the_list_ends_the_task_quietly(monkeypatch):
+    program = dispatch()
+    collected = []
+    monkeypatch.setattr(adapter, "collect_observations", lambda *args, **kwargs: collected.append(args))
+    bn.queue_answers("get_choice_input", None)
+    plugin.forge_for_function(program.bv, program.func)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.finished and not collected and not bn.forms and not bn.message_boxes and not bn.logs("warn")
+
+
+def test_collecting_the_evidence_stops_at_a_cancel(monkeypatch):
+    program = dispatch()
+    h = HLIL(program.func)
+    h.install(h.block(*[h.cmp_e(h.var(program.cmd), h.const(n)) for n in range(4 * POLL_INTERVAL)]))
+    collect = adapter.collect_observations
+    results = []
+
+    def cancel_then_collect(*args, **kwargs):
+        bn.BackgroundTaskThread.started[-1].cancel()  # Cancel pressed as the walk starts
+        result = collect(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(adapter, "collect_observations", cancel_then_collect)
+    bn.queue_answers("get_choice_input", 0)
     bn.queue_answers("get_form_input", True)
     plugin.forge_for_function(program.bv, program.func)
-    assert finished_at_choice == [True] and len(bn.main_thread_calls) == 1  # choice and preview: one main-thread call
-    assert str(program.cmd.type) == "enum dispatch_arg1_t"
+    (result,) = results
+    assert result.truncated and 0 < len(result.observations) < POLL_INTERVAL  # the walk ended at its first poll
+    assert not bn.forms and not bn.message_boxes and not bn.logs("warn") and not bn.logs("error")
+    assert len(bn.main_thread_calls) == 1  # the choice only: no preview
+    assert program.bv.get_type_by_name("dispatch_arg1_t") is None and str(program.cmd.type) == "uint32_t"
+
+
+def test_a_cancel_that_empties_the_evidence_is_not_reported(monkeypatch):
+    program = dispatch()
+
+    def cancelled_walk(*args, **kwargs):
+        bn.BackgroundTaskThread.started[-1].cancel()
+        assert kwargs["should_stop"]() is True  # the task's check sees the cancel
+        return Collection(args[1], (), frozenset(), truncated=True)  # nothing read before the stop
+
+    monkeypatch.setattr(adapter, "collect_observations", cancelled_walk)
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_from_line(program.bv, program.statements[0])
+    assert not bn.message_boxes and not bn.logs("warn") and not bn.forms and not bn.main_thread_calls
 
 
 def test_a_task_cancelled_after_generating_the_hlil_changes_nothing(monkeypatch):

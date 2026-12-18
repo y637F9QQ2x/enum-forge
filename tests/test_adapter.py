@@ -568,6 +568,57 @@ def test_session_without_evidence():
         adapter.start_session(program.bv, program.func, unused, adapter.function_tree(program.func))
 
 
+def test_collecting_the_evidence_can_be_stopped():
+    program = dispatch()
+    h = HLIL(program.func)
+    h.install(h.block(*[h.cmp_e(h.var(program.cmd), h.const(n)) for n in range(4 * POLL_INTERVAL)]))
+    tree = adapter.function_tree(program.func)
+    full = adapter.start_session(program.bv, program.func, program.cmd, tree)
+    assert len(full.collection.observations) == 4 * POLL_INTERVAL and not full.collection.truncated
+    asked = []
+
+    def stop():
+        asked.append(True)
+        return True
+
+    stopped = adapter.start_session(program.bv, program.func, program.cmd, tree, should_stop=stop)
+    assert stopped.collection.truncated and 0 < len(stopped.collection.observations) < POLL_INTERVAL
+    assert stopped.collection.observations == full.collection.observations[: len(stopped.collection.observations)]
+    assert "Note: the function is very large; only part of it was read." in stopped.context_notes()
+    assert asked == [True]  # the stop is remembered across the walks
+    kept = adapter.start_session(program.bv, program.func, program.cmd, tree, should_stop=lambda: False)
+    assert kept.collection == full.collection
+
+
+def test_a_stopped_session_also_stops_reading_the_types():
+    program = dispatch()
+    for n in range(POLL_INTERVAL + 5):
+        program.bv.define_user_type(f"T{n}_t", bn.Type.int(4))
+    tree = adapter.function_tree(program.func)
+    stopped = adapter.start_session(program.bv, program.func, program.cmd, tree, should_stop=lambda: True)
+    assert stopped.types.truncated and len(stopped.types.other_types) == POLL_INTERVAL - 1
+    assert not adapter.start_session(program.bv, program.func, program.cmd, tree).types.truncated
+
+
+def test_ranking_the_candidates_can_be_stopped(monkeypatch):
+    program = dispatch()
+    asked = []
+    rank = adapter.rank_candidates
+
+    def ranking(root, **kwargs):
+        asked.append(kwargs.get("should_stop"))
+        return rank(root, **kwargs)
+
+    monkeypatch.setattr(adapter, "rank_candidates", ranking)
+
+    def stop():
+        return False
+
+    adapter.function_target(program.func, Chooser(0), should_stop=stop)
+    adapter.line_target(program.statements[2], Chooser(0), should_stop=stop)  # rax_1 = arg1: two variables
+    assert len(asked) == 2 and all(check is stop for check in asked)
+
+
 def test_flags_session():
     program = dispatch()
     session = adapter.start_session(program.bv, program.func, program.flags, adapter.function_tree(program.func))

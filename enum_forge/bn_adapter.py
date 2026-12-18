@@ -15,8 +15,8 @@ Everything that touches the Binary Ninja API lives here:
 Prompts are passed in as callbacks, so the module runs against the fake API in
 ``tests/``; without a callback, a needed prompt is handed back as a :class:`Choice` to
 ask later (on the main thread).  The readings that can take long (whole-function trees,
-the file's types) take a ``should_stop`` callback, which a cancellable background task
-passes.  Every read of a Binary Ninja object is guarded: an object that does not
+the ranking of candidates, the evidence for the variable, the file's types) take a
+``should_stop`` callback, which a cancellable background task passes.  Every read of a Binary Ninja object is guarded: an object that does not
 behave as expected is skipped rather than allowed to break the command.
 """
 
@@ -660,7 +660,7 @@ def line_target(
         raise ActionError(f"no variable is used on the line{at}")
     if len(found) == 1:
         return func, found[0], tree
-    ranks = {candidate.identity: candidate for candidate in rank_candidates(tree.root)}
+    ranks = {candidate.identity: candidate for candidate in rank_candidates(tree.root, should_stop=should_stop)}
     found = found[:MAX_CHOICES]
     labels = [_candidate_label(var, ranks.get(var_identity(var))) for var in found]
     return func, _pick(found, labels, choose, "Forge an enumeration from which variable on this line?"), tree
@@ -680,7 +680,8 @@ def function_target(
     cursor = by_identity.get(var_identity(cursor_var)) if cursor_var is not None else None
     if cursor is not None:
         return cursor, tree
-    candidates = [candidate for candidate in rank_candidates(tree.root) if candidate.identity in by_identity]
+    ranked = rank_candidates(tree.root, should_stop=should_stop)
+    candidates = [candidate for candidate in ranked if candidate.identity in by_identity]
     if not candidates:
         raise ActionError(
             f"no variable of {function_name(func)} is switched on, compared with, bit-tested against or assigned "
@@ -767,17 +768,30 @@ class ForgeSession:
 
 
 def start_session(
-    bv: Any, func: Any, var: Any, tree: BuiltTree, *, follow_copies: bool = True, types: Optional[ViewTypes] = None
+    bv: Any,
+    func: Any,
+    var: Any,
+    tree: BuiltTree,
+    *,
+    follow_copies: bool = True,
+    types: Optional[ViewTypes] = None,
+    should_stop: StopCheck = None,
 ) -> ForgeSession:
-    """Collect the evidence for ``var`` from ``tree``, and read the file's types unless ``types`` were read already."""
+    """Collect the evidence for ``var`` from ``tree``, and read the file's types unless ``types`` were read already.
+
+    The evidence is a walk of the whole function: a cancellable task passes
+    ``should_stop``, which can end it early (the collection is then marked truncated).
+    """
     info = variable_info(bv, func, var)
     name = function_name(func)
-    collection = collect_observations(tree.root, info.identity, follow_copies=follow_copies)
+    collection = collect_observations(tree.root, info.identity, follow_copies=follow_copies, should_stop=should_stop)
     if not collection.observations:
         raise ActionError(
             f"no constant is switched on, compared with, bit-tested against or assigned to {info.name} in {name}"
         )
-    return ForgeSession(bv, func, info, collection, types if types is not None else view_types(bv), name, tree.truncated)
+    if types is None:
+        types = view_types(bv, should_stop=should_stop)
+    return ForgeSession(bv, func, info, collection, types, name, tree.truncated)
 
 
 # ------------------------------------------------------------------- apply

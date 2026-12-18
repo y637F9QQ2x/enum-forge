@@ -300,6 +300,119 @@ def test_text_files_are_utf8_lf_without_bom():
                 raw.decode("utf-8")
 
 
+PERF_VARIABLE = "ENUM_FORGE_PERF"
+"""The opt-in for wall-clock budgets: shared CI runners are several times slower than a workstation."""
+CLOCKS = {
+    "perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "process_time_ns", "thread_time",
+    "thread_time_ns", "time", "time_ns",
+}
+
+
+def _ungated_timing_asserts(tree: ast.AST) -> list:
+    """Lines of assertions that compare a clock reading (directly or through a variable) outside a PERF gate.
+
+    A gate is an ``if`` whose test mentions ``ENUM_FORGE_PERF`` (``if os.environ.get("ENUM_FORGE_PERF"):``);
+    only its body is gated.  ``if <clock comparison>: pytest.fail(...)`` (or ``raise``) counts as an assertion.
+    """
+    imported = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "time"
+        for alias in node.names
+        if alias.name in CLOCKS
+    }
+
+    def reads_clock(expr: ast.AST, derived: set) -> bool:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "time":
+                    if func.attr in CLOCKS:
+                        return True
+                if isinstance(func, ast.Name) and func.id in imported:
+                    return True
+            if isinstance(node, ast.Name) and node.id in derived:
+                return True
+        return False
+
+    derived: set = set()
+    changed = True
+    while changed:  # names bound to a clock reading, or to anything computed from one
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+                if reads_clock(node.value, derived):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for name in (n for target in targets for n in ast.walk(target) if isinstance(n, ast.Name)):
+                        if name.id not in derived:
+                            derived.add(name.id)
+                            changed = True
+
+    def clock_comparison(expr: ast.AST) -> bool:
+        return any(isinstance(node, ast.Compare) and reads_clock(node, derived) for node in ast.walk(expr))
+
+    def fails(statements: list) -> bool:
+        for node in (n for statement in statements for n in ast.walk(statement)):
+            if isinstance(node, ast.Raise):
+                return True
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Attribute) and func.attr == "fail") or (isinstance(func, ast.Name) and func.id == "fail"):
+                    return True
+        return False
+
+    found = []
+
+    def visit(node: ast.AST, gated: bool) -> None:
+        if isinstance(node, ast.If):
+            gate = any(isinstance(n, ast.Constant) and n.value == PERF_VARIABLE for n in ast.walk(node.test))
+            if not gated and not gate and clock_comparison(node.test) and fails(node.body):
+                found.append(node.lineno)
+            for child in node.body:
+                visit(child, gated or gate)
+            for child in node.orelse:
+                visit(child, gated)
+            return
+        if isinstance(node, ast.Assert) and not gated and clock_comparison(node):
+            found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+
+    visit(tree, False)
+    return found
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_wall_clock_budget_runs_by_default(path):
+    """Every elapsed-time assertion is opt-in (ENUM_FORGE_PERF); the work and its functional checks still run."""
+    assert not _ungated_timing_asserts(_tree(path)), f"{_rel(path)}: lines {_ungated_timing_asserts(_tree(path))}"
+
+
+def test_the_timing_check_catches_every_form():
+    for source in (
+        "import time\nstarted = time.perf_counter()\nassert time.perf_counter() - started < 30",
+        "import time\nstarted = time.monotonic()\nelapsed = time.monotonic() - started\nassert elapsed < 30",
+        "from time import perf_counter as clock\nstarted = clock()\nassert clock() - started <= 1",
+        "import time, pytest\nstarted = time.process_time()\nif time.process_time() - started > 5:\n    pytest.fail('slow')",
+        "import os, time\nstarted = time.perf_counter()\nif os.environ.get('ENUM_FORGE_PERF'):\n    pass\n"
+        "else:\n    assert time.perf_counter() - started < 30",
+        "import os, time\ndef test():\n    started = time.time()\n    if os.environ.get('OTHER_PERF'):\n"
+        "        assert time.time() - started < 30",
+    ):
+        assert _ungated_timing_asserts(ast.parse(source)), source
+    for source in (
+        "import os, time\nstarted = time.perf_counter()\nif os.environ.get('ENUM_FORGE_PERF'):\n"
+        "    assert time.perf_counter() - started < 30",
+        "import os, time\ndef test():\n    started = time.perf_counter()\n    assert len('abc') == 3\n"
+        "    if os.environ.get('ENUM_FORGE_PERF'):\n        assert time.perf_counter() - started < 30",
+        "import time\nstarted = time.perf_counter()\nassert isinstance(started, float)",
+        "assert 1 < 2",
+    ):
+        assert _ungated_timing_asserts(ast.parse(source)) == [], source
+    flagged = _ungated_timing_asserts(ast.parse("import time\nstarted = time.perf_counter()\nassert started == started"))
+    assert flagged == [3]  # conservative: any comparison of a clock reading needs the gate
+
+
 ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic")
 """Spelled in pieces so that this file does not match itself."""
 

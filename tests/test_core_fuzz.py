@@ -1,8 +1,9 @@
 """Seeded fuzzing of the core.
 
-Each test runs at least 2000 iterations from a fixed seed, so failures are reproducible.
-Malformed input may only raise the core's own errors; results must satisfy the stated
-invariants.
+Each test runs at least 2000 iterations from a fixed seed, so failures are reproducible
+(the cancelled walks, each over a thousand nodes or more so that the walk is polled,
+run 500).  Malformed input may only raise the core's own errors; results must satisfy
+the stated invariants.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from enum_forge.core.model import KINDS, EnumMember, ILExpr, Observation, VarRef
 from enum_forge.core.naming import is_identifier
 
 ITERATIONS = 2000
+STOP_SCENARIOS = 500
 SEED = 1337
 WIDTHS = (1, 2, 4, 8)
 IDENTITIES = ((1, 0, 10), (1, 0, 11), (0, 0, -8), (1, 1, 10))
@@ -169,6 +171,54 @@ def test_fuzz_extraction_and_planning_end_to_end():
         except PlanError:
             continue
         assert proposal.c_text().startswith("enum ")
+
+
+def _is_subsequence(part, whole) -> bool:
+    remaining = iter(whole)
+    return all(any(item == candidate for candidate in remaining) for item in part)
+
+
+def test_fuzz_stopped_walks_return_part_of_the_evidence():
+    """A cancel at any poll, by any kind of answer, never raises and only ever drops evidence.
+
+    Each random function (a block of statements drawn from a few random trees, mostly
+    large enough for the walks to be polled) is stopped in four different ways.
+    """
+    r = random.Random(SEED + 8)
+    scenarios = 0
+    stops = 0
+    while scenarios < STOP_SCENARIOS:
+        pool = [random_tree(r) for _ in range(r.randrange(1, 6))]
+        root = ILExpr("BLOCK", tuple(("body", r.choice(pool)) for _ in range(r.randrange(30, 120))))
+        target = r.choice(IDENTITIES)
+        follow = r.random() < 0.8
+        full = collect_observations(root, target, follow_copies=follow)
+        for _ in range(4):
+            scenarios += 1
+            stop_at = r.choice((0, 0, 1, 2))
+            answer = r.choice((True, 1, "yes", RuntimeError("core")))
+            polls = []
+
+            def should_stop():
+                polls.append(None)
+                if len(polls) <= stop_at:
+                    return r.choice((False, 0, None, ""))
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            stopped = collect_observations(root, target, follow_copies=follow, should_stop=should_stop)
+            requested = len(polls) > stop_at
+            stops += requested
+            assert len(polls) <= stop_at + 1  # once asked to stop, the walks never ask again
+            assert stopped.truncated == (full.truncated or requested)
+            assert _is_subsequence(stopped.observations, full.observations)
+            assert stopped.copies <= full.copies
+            if not requested:
+                assert stopped == full
+        ranked = rank_candidates(root, should_stop=lambda: r.random() < 0.5)
+        assert all(candidate.observations >= 1 for candidate in ranked)
+    assert stops >= STOP_SCENARIOS // 4  # the random functions are large enough to be stopped often
 
 
 def test_fuzz_merge_preserves_existing_members():

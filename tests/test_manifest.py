@@ -61,7 +61,7 @@ def test_metadata_version_api_and_type(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
 
 
 def test_name(manifest):
@@ -161,6 +161,9 @@ def test_workflows():
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    # macOS runners are scarce: a cancelled macOS job fails the whole run, so no job may run there.
+    assert "macos" not in ci.lower() and "include:" not in ci
     release = _read(".github/workflows/release.yml")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
 
@@ -184,7 +187,7 @@ def test_readme_documents_commands_settings_and_naming():
     license_section = readme.split("\n## License\n", 1)[1]
     assert "Vector35/sample_plugin" in license_section and "Vector35/binaryninja-api" in license_section
     assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
-    assert "`BN_API_PATH`" in readme
+    assert "`BN_API_PATH`" in readme and "`ENUM_FORGE_PERF`" in readme
     for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert target.startswith("https://"), target
 

@@ -28,15 +28,19 @@ copies (``y#1 = x#0``) and phi functions count as the variable; without SSA, who
 variables connected by copies do.  Relational comparisons (``x < 5``) contribute no
 values but vote on signedness.
 
-Every walk is iterative and bounded.
+Every walk is iterative and bounded.  A caller that runs in a cancellable task passes
+``should_stop``: it is polled every :data:`~.iltree.POLL_INTERVAL` nodes, and the walk
+ends early (the result is then marked ``truncated`` where it has that flag) once it
+returns True.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from .iltree import POLL_INTERVAL
 from .model import (
     KIND_ASSIGN,
     KIND_BIT_CLEAR,
@@ -97,9 +101,34 @@ _MAX_CAST_DEPTH = 32
 _MAX_WALK = 2_000_000
 _HINT_SIGNED = "signed"
 _HINT_UNSIGNED = "unsigned"
+_ShouldStop = Optional[Callable[[], Any]]
+"""``should_stop()`` returns True once a walk should end (a cancelled task)."""
 
 
 # ------------------------------------------------------------------ helpers
+
+
+def _stop_requested(should_stop: Callable[[], Any]) -> bool:
+    """What ``should_stop()`` says; a callback that raises counts as a request to stop."""
+    try:
+        return bool(should_stop())
+    except Exception:
+        return True
+
+
+class _StopCheck:
+    """``should_stop`` for several walks in a row: remembers a request to stop, so every later walk ends too."""
+
+    __slots__ = ("_should_stop", "stopped")
+
+    def __init__(self, should_stop: _ShouldStop) -> None:
+        self._should_stop = should_stop
+        self.stopped = False
+
+    def __call__(self) -> bool:
+        if not self.stopped and self._should_stop is not None:
+            self.stopped = _stop_requested(self._should_stop)
+        return self.stopped
 
 
 def strip_casts(expr: Optional[ILExpr]) -> Optional[ILExpr]:
@@ -155,17 +184,23 @@ def _bits_for(size: int, constant: int) -> int:
     return 64
 
 
-def walk(root: ILExpr, *, shallow: bool = False) -> Iterator[Tuple[ILExpr, Optional[int]]]:
+def walk(
+    root: ILExpr, *, shallow: bool = False, should_stop: _ShouldStop = None
+) -> Iterator[Tuple[ILExpr, Optional[int]]]:
     """Every node of ``root`` in pre-order, with the nearest known address.
 
     With ``shallow`` the nested statements of control statements (bodies, branches and
-    cases) are not entered: the walk covers one line.
+    cases) are not entered: the walk covers one line.  ``should_stop`` (when given) is
+    called after every :data:`~.iltree.POLL_INTERVAL` nodes; the walk ends as soon as
+    it returns True (or raises).
     """
     if not isinstance(root, ILExpr):
         raise TypeError("root must be an ILExpr")
     stack: List[Tuple[ILExpr, Optional[int]]] = [(root, root.address)]
     count = 0
     while stack and count < _MAX_WALK:
+        if should_stop is not None and count and count % POLL_INTERVAL == 0 and _stop_requested(should_stop):
+            return
         node, inherited = stack.pop()
         here = node.address if node.address is not None else inherited
         count += 1
@@ -332,18 +367,18 @@ def _node_sites(node: ILExpr, address: Optional[int]) -> Iterator[Site]:
         yield from _assign_sites(node, address)
 
 
-def sites(root: ILExpr, *, shallow: bool = False) -> Iterator[Site]:
-    """Every piece of evidence in ``root``, for any variable, in walk order."""
-    for node, address in walk(root, shallow=shallow):
+def sites(root: ILExpr, *, shallow: bool = False, should_stop: _ShouldStop = None) -> Iterator[Site]:
+    """Every piece of evidence in ``root``, for any variable, in walk order (see :func:`walk` for ``should_stop``)."""
+    for node, address in walk(root, shallow=shallow, should_stop=should_stop):
         yield from _node_sites(node, address)
 
 
 # ------------------------------------------------------------------- copies
 
 
-def copy_edges(root: ILExpr) -> Iterator[Tuple[VarRef, VarRef]]:
+def copy_edges(root: ILExpr, *, should_stop: _ShouldStop = None) -> Iterator[Tuple[VarRef, VarRef]]:
     """``(destination, source)`` of every copy: ``y = x``, ``y#1 = x#0``, ``y#2 = phi(x#0, y#1)``."""
-    for node, _ in walk(root):
+    for node, _ in walk(root, should_stop=should_stop):
         if node.op in INIT_OPS:
             source = var_of(node.first("src"))
             if node.var is not None and source is not None:
@@ -357,10 +392,10 @@ def copy_edges(root: ILExpr) -> Iterator[Tuple[VarRef, VarRef]]:
                 yield node.var, source
 
 
-def variables_in(root: ILExpr, *, shallow: bool = False) -> Tuple[VarRef, ...]:
+def variables_in(root: ILExpr, *, shallow: bool = False, should_stop: _ShouldStop = None) -> Tuple[VarRef, ...]:
     """Every variable reference in ``root`` (reads, initialisations, phi functions), first seen first."""
     seen: Dict[VarRef, None] = {}
-    for node, _ in walk(root, shallow=shallow):
+    for node, _ in walk(root, shallow=shallow, should_stop=should_stop):
         if node.var is not None:
             seen.setdefault(node.var, None)
         for source in node.sources:
@@ -369,28 +404,34 @@ def variables_in(root: ILExpr, *, shallow: bool = False) -> Tuple[VarRef, ...]:
 
 
 def aliases_of(
-    root: ILExpr, target: VarIdentity, *, follow_copies: bool = True, limit: int = MAX_ALIASES
+    root: ILExpr,
+    target: VarIdentity,
+    *,
+    follow_copies: bool = True,
+    limit: int = MAX_ALIASES,
+    should_stop: _ShouldStop = None,
 ) -> Tuple[frozenset, bool]:
     """``(references, truncated)``: the references that stand for ``target``.
 
     These are every reference with the target's identity (any SSA version) plus, with
     ``follow_copies``, everything connected to them by copies, found breadth-first.  At
-    most ``limit`` references are kept; ``truncated`` says whether the limit cut the
-    search short.
+    most ``limit`` references are kept; ``truncated`` says whether the limit, or a
+    request to stop (see :func:`walk`), cut the search short.
     """
     if not is_identity(target):
         raise ValueError("target must be a (source type, index, storage) triple of integers")
-    seeds = [ref for ref in variables_in(root) if ref.identity == target]
+    stop = _StopCheck(should_stop)
+    seeds = [ref for ref in variables_in(root, should_stop=stop) if ref.identity == target]
     seeds.append(VarRef(target))
     found: Dict[VarRef, None] = dict.fromkeys(seeds)
     if not follow_copies:
-        return frozenset(found), False
+        return frozenset(found), stop.stopped
     graph: Dict[VarRef, List[VarRef]] = {}
-    for dest, source in copy_edges(root):
+    for dest, source in copy_edges(root, should_stop=stop):
         graph.setdefault(dest, []).append(source)
         graph.setdefault(source, []).append(dest)
     queue: Deque[VarRef] = deque(found)
-    truncated = False
+    truncated = stop.stopped
     while queue:
         current = queue.popleft()
         for neighbour in graph.get(current, ()):
@@ -435,19 +476,25 @@ def collect_observations(
     *,
     follow_copies: bool = True,
     max_observations: int = MAX_OBSERVATIONS,
+    should_stop: _ShouldStop = None,
 ) -> Collection:
-    """The observations about ``target`` (and its copies) anywhere in ``root``."""
+    """The observations about ``target`` (and its copies) anywhere in ``root``.
+
+    ``should_stop`` (see :func:`walk`) can end the walks early; the collection then
+    holds what was found so far and is marked ``truncated``.
+    """
     if not is_identity(target):
         raise ValueError("target must be a (source type, index, storage) triple of integers")
     if not is_int(max_observations) or max_observations < 0:
         raise ValueError("max_observations must be a non-negative integer")
     if root is None:
         return Collection(target, (), frozenset())
-    references, truncated = aliases_of(root, target, follow_copies=follow_copies)
+    stop = _StopCheck(should_stop)
+    references, truncated = aliases_of(root, target, follow_copies=follow_copies, should_stop=stop)
     observations: List[Observation] = []
     ignored: List[Ignored] = []
     signed = unsigned = 0
-    for site in sites(root):
+    for site in sites(root, should_stop=stop):
         if site.var not in references:
             continue
         if site.observation is not None:
@@ -463,6 +510,7 @@ def collect_observations(
         else:
             unsigned += 1
     copies = frozenset(ref.identity for ref in references) - {target}
+    truncated = truncated or stop.stopped
     return Collection(target, tuple(observations), copies, signed, unsigned, tuple(ignored), truncated)
 
 
@@ -477,18 +525,19 @@ class Candidate:
     kinds: Tuple[Tuple[str, int], ...]
 
 
-def rank_candidates(root: Optional[ILExpr]) -> Tuple[Candidate, ...]:
+def rank_candidates(root: Optional[ILExpr], *, should_stop: _ShouldStop = None) -> Tuple[Candidate, ...]:
     """The variables of ``root`` that have evidence, the most promising first.
 
     Variables are ordered by the number of distinct constants they are compared with
     (assignments do not count), then by the number of observations.  Copies are not
-    followed here.
+    followed here.  ``should_stop`` (see :func:`walk`) can end the walk early; the
+    ranking then covers the part of ``root`` that was read.
     """
     if root is None:
         return ()
     counts: Dict[VarIdentity, Dict[str, int]] = {}
     values: Dict[VarIdentity, Set[int]] = {}
-    for site in sites(root):
+    for site in sites(root, should_stop=should_stop):
         if site.observation is None:
             continue
         identity = site.var.identity

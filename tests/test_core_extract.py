@@ -17,6 +17,7 @@ from enum_forge.core.extract import (
     variables_in,
     walk,
 )
+from enum_forge.core.iltree import POLL_INTERVAL
 from enum_forge.core.model import (
     KIND_ASSIGN,
     KIND_BIT_CLEAR,
@@ -84,6 +85,74 @@ def test_walk_orders_and_inherits_addresses():
     assert all(address == 0x1000 for _, address in seen)
     shallow = [node.op for node, _ in walk(if_(cmp_e(var(), const(1)), true=block(assign(var(), const(2)))), shallow=True)]
     assert shallow == ["IF", "CMP_E", "VAR", "CONST"]
+
+
+# ------------------------------------------------------- stopping (cancel)
+
+
+def comparisons(count, target=X, start=0):
+    """``count`` comparisons of ``target`` with ``start``, ``start + 1``, ... (three nodes each)."""
+    return [cmp_e(var(target), const(start + n)) for n in range(count)]
+
+
+def test_walk_can_be_stopped():
+    root = block(*comparisons(2000))  # 6001 nodes
+    asked = []
+
+    def stop():
+        asked.append(True)
+        return True
+
+    assert len(list(walk(root, should_stop=stop))) == POLL_INTERVAL and asked == [True]
+    polls = []
+    assert len(list(walk(root, should_stop=lambda: polls.append(1)))) == 6001  # a falsy answer goes on
+    assert len(polls) == 6001 // POLL_INTERVAL
+
+    def broken():
+        raise RuntimeError("core")
+
+    assert len(list(walk(root, should_stop=broken))) == POLL_INTERVAL  # a failing check counts as a stop
+    assert len(list(walk(block(), should_stop=stop))) == 1 and asked == [True]  # never asked before a full interval
+    assert [node.op for node, _ in walk(root, shallow=True, should_stop=stop)] == ["BLOCK"]
+
+
+def test_collect_observations_can_be_stopped():
+    root = block(var_init(Y, var(X)), *comparisons(3000, Y))
+    nodes = len(list(walk(root)))
+    full = collect_observations(root, X)
+    assert len(full.observations) == 3000 and not full.truncated and full.copies == frozenset({Y})
+    polls = []
+    assert collect_observations(root, X, should_stop=lambda: polls.append(1)) == full
+    assert len(polls) == 3 * (nodes // POLL_INTERVAL)  # the alias, copy and evidence walks all poll
+    asked = []
+
+    def stop():
+        asked.append(True)
+        return True
+
+    stopped = collect_observations(root, X, should_stop=stop)
+    assert stopped.truncated and 0 < len(stopped.observations) < POLL_INTERVAL
+    assert stopped.observations == full.observations[: len(stopped.observations)]
+    assert stopped.copies == frozenset({Y}) and asked == [True]  # a stop is remembered: asked once
+    lone = collect_observations(root, Y, follow_copies=False, should_stop=stop)
+    assert lone.truncated and len(lone.observations) < POLL_INTERVAL
+
+
+def test_aliases_of_can_be_stopped():
+    root = block(*comparisons(2000, Y), var_init(Y, var(X)))  # the copy comes last
+    assert aliases_of(root, X) == (frozenset({ref(X), ref(Y)}), False)
+    assert aliases_of(root, X, should_stop=lambda: False) == (frozenset({ref(X), ref(Y)}), False)
+    assert aliases_of(root, X, should_stop=lambda: True) == (frozenset({ref(X)}), True)
+    assert aliases_of(root, X, follow_copies=False, should_stop=lambda: True) == (frozenset({ref(X)}), True)
+    assert aliases_of(root, X, follow_copies=False, should_stop=lambda: False) == (frozenset({ref(X)}), False)
+
+
+def test_rank_candidates_can_be_stopped():
+    root = block(*comparisons(2000), *comparisons(3, Y))
+    assert [candidate.identity for candidate in rank_candidates(root)] == [X, Y]
+    assert rank_candidates(root, should_stop=lambda: False) == rank_candidates(root)
+    stopped = rank_candidates(root, should_stop=lambda: True)
+    assert [candidate.identity for candidate in stopped] == [X] and stopped[0].values < POLL_INTERVAL
 
 
 # -------------------------------------------------------------------- sites

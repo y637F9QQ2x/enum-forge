@@ -12,10 +12,11 @@ The flow collects the evidence (see :mod:`.core.extract`), shows the proposed
 enumeration in a preview where the name, prefix and kind can be changed and the C
 text edited, and applies it (defining or extending the enumeration and retyping the
 variable) as one undo step.  With Binary Ninja's UI, the evidence (the function's High
-Level IL, generated first when needed, and the file's types) is read in a background
-task that can be cancelled; the task ends before the choice of variable and the
-preview are shown on the main thread.  Without a UI everything runs at once.  Results
-and failures go to the log and the status bar; failures also open a message box.
+Level IL, generated first when needed, the file's types and the constants the variable
+is compared with) is read in a background task that can be cancelled.  Only the prompts
+run on the main thread: the choice of variable, while the task waits for it, and the
+preview, after the task has ended.  Without a UI everything runs at once.  Results and
+failures go to the log and the status bar; failures also open a message box.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import functools
 import json
 import traceback
+from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 import binaryninja as bn
@@ -235,17 +237,60 @@ def _on_main_thread(func: Callable[[], Any]) -> Any:
 
 
 StopCheck = Optional[Callable[[], bool]]
-Prepare = Callable[[StopCheck], Callable[[], None]]
-"""``prepare(should_stop)`` reads the evidence and returns what is left to do on the main thread."""
+
+
+@dataclass(frozen=True)
+class _Reading:
+    """What was read before the evidence: the function's tree, the file's types and the variable.
+
+    ``target`` is the variable, or an :class:`~.bn_adapter.Choice` still to be asked on
+    the main thread.  The evidence for the variable is collected afterwards
+    (:meth:`session`) because it walks the whole function: a background task does it
+    once the choice is made.
+    """
+
+    bv: Any
+    func: Any
+    target: Any
+    tree: Any
+    types: Any
+    follow_copies: bool
+
+    def choice(self) -> Optional[adapter.Choice]:
+        """The choice of variable still to be asked, or None when the variable is known."""
+        return self.target if isinstance(self.target, adapter.Choice) else None
+
+    def variable(self) -> Any:
+        """The variable; a choice is asked here (call it on the main thread)."""
+        choice = self.choice()
+        return choice.pick(_choose) if choice is not None else self.target
+
+    def session(self, var: Any, should_stop: StopCheck) -> adapter.ForgeSession:
+        """Collect the evidence for ``var``; ``should_stop`` can end the walk early."""
+        return adapter.start_session(
+            self.bv,
+            self.func,
+            var,
+            self.tree,
+            follow_copies=self.follow_copies,
+            types=self.types,
+            should_stop=should_stop,
+        )
+
+
+Prepare = Callable[[StopCheck], _Reading]
+"""``prepare(should_stop)`` reads the function and the file's types, and names the variable (or the choice)."""
 
 
 class _ForgeTask(bn.BackgroundTaskThread):
-    """Reads the evidence in a cancellable background task, then continues on the main thread.
+    """Reads the evidence in a cancellable background task; only the prompts run on the main thread.
 
     The task generates the function's High Level IL when needed, then reads it (the
     function's tree, the candidates and the file's types) while polling for a cancel.
-    It leaves the status bar before the choice of variable and the preview, which run
-    on the main thread together with the change itself.
+    When the variable is still to be chosen, the list is shown on the main thread while
+    the task waits; the evidence for the variable (a walk of the whole function) is then
+    collected in the task, again polling for a cancel.  The task leaves the status bar
+    before the preview, which runs on the main thread together with the change itself.
     """
 
     def __init__(self, func: Any, title: str, prepare: Prepare) -> None:
@@ -269,47 +314,51 @@ class _ForgeTask(bn.BackgroundTaskThread):
         if self.cancelled:
             raise adapter.Cancelled()
 
+    def _cancellable(self, read: Callable[[], Any]) -> Any:
+        """``read()``, a reading that polls for a cancel: after a cancel it ends the task quietly."""
+        try:
+            result = read()
+        except EnumForgeError:
+            self._check_cancelled()  # a reading cut short by the cancel is no failure to report
+            raise
+        self._check_cancelled()
+        return result
+
     def _work(self) -> None:
         self.progress = f"{TITLE}: generating the High Level IL of {self.function}"
         if adapter.hlil_of(self.func) is None:
             raise adapter.ActionError(f"the High Level IL of {self.function} cannot be generated")
         self._check_cancelled()
         self.progress = f"{TITLE}: reading the High Level IL of {self.function}"
-        try:
-            interact = self.prepare(self._stop_requested)
-        except EnumForgeError:
-            self._check_cancelled()  # a reading cut short by the cancel is no failure to report
-            raise
-        self._check_cancelled()
-        self.finish()  # leave the status bar before the choice and the preview
-        _on_main_thread(interact)
+        reading: _Reading = self._cancellable(lambda: self.prepare(self._stop_requested))
+        var = reading.target
+        if reading.choice() is not None:
+            self.progress = f"{TITLE}: choosing a variable of {self.function}"
+            var = _on_main_thread(reading.variable)  # only the prompt runs on the main thread
+            self._check_cancelled()
+        self.progress = f"{TITLE}: collecting the evidence for {adapter.variable_name(var)} in {self.function}"
+        session = self._cancellable(lambda: reading.session(var, self._stop_requested))
+        self.finish()  # leave the status bar before the preview
+        _on_main_thread(functools.partial(_forge, session))
 
 
 def _run(func: Any, title: str, prepare: Prepare) -> None:
     """Read the evidence in a cancellable background task with a UI; without one, right here."""
     if not _ui_enabled():
-        prepare(None)()
+        reading = prepare(None)
+        _forge(reading.session(reading.variable(), None))
         return
     _ForgeTask(func, title, prepare).start()
 
 
-def _prepared(bv: Any, func: Any, var: Any, tree: Any, should_stop: StopCheck) -> Callable[[], None]:
-    """Read the file's types (and the evidence, once the variable is known); return what runs on the main thread.
+def _prepared(bv: Any, func: Any, var: Any, tree: Any, should_stop: StopCheck) -> _Reading:
+    """Read the file's types; the evidence is collected once the variable is known (see :class:`_Reading`).
 
     ``var`` is a variable, or an :class:`~.bn_adapter.Choice` to ask on the main thread.
     """
     follow = _follow_copies()
     types = adapter.view_types(bv, should_stop=should_stop)
-    if isinstance(var, adapter.Choice):
-        choice = var
-
-        def interact() -> None:
-            chosen = choice.pick(_choose)
-            _forge(adapter.start_session(bv, func, chosen, tree, follow_copies=follow, types=types))
-
-        return interact
-    session = adapter.start_session(bv, func, var, tree, follow_copies=follow, types=types)
-    return functools.partial(_forge, session)
+    return _Reading(bv, func, var, tree, types, follow)
 
 
 # ------------------------------------------------------------------- preview
@@ -481,7 +530,7 @@ def forge_from_line(bv: Any, instr: Any) -> None:
         raise adapter.ActionError("the line does not belong to a function")
     cursor = ui_bridge.cursor_variable(bv, func)
 
-    def prepare(should_stop: StopCheck) -> Callable[[], None]:
+    def prepare(should_stop: StopCheck) -> _Reading:
         _, var, tree = adapter.line_target(instr, None, cursor, should_stop=should_stop)
         return _prepared(bv, func, var, tree, should_stop)
 
@@ -492,7 +541,7 @@ def forge_from_line(bv: Any, instr: Any) -> None:
 def forge_for_function(bv: Any, func: Any) -> None:
     cursor = ui_bridge.cursor_variable(bv, func)
 
-    def prepare(should_stop: StopCheck) -> Callable[[], None]:
+    def prepare(should_stop: StopCheck) -> _Reading:
         var, tree = adapter.function_target(func, None, cursor, should_stop=should_stop)
         return _prepared(bv, func, var, tree, should_stop)
 

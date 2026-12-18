@@ -18,8 +18,8 @@ are named after their bit pattern (``PREFIX_0x80004005``), the way the decompile
 writes them.
 
 The prefix is the one the user gives, or is derived from the variable: a name the user
-chose (``msgType``) gives ``MSG_TYPE``; an automatic name (``arg2``, ``var_1c``,
-``rax_1``) is combined with the unqualified function name (``PARSE_PACKET_ARG2``; see
+chose (``msgType``) gives ``MSG_TYPE``; an automatic name (``arg2``, ``arg_8``,
+``var_1c``, ``rax_1``) is combined with the unqualified function name (``PARSE_PACKET_ARG2``; see
 :func:`function_stem` for C++ and mangled names).  The enumeration is named the same way
 in lower case with a ``_t`` suffix (``msg_type_t``).
 
@@ -83,7 +83,7 @@ _SEPARATOR_RE = re.compile(r"[^A-Za-z0-9]+")
 _RUST_HASH_RE = re.compile(r"h[0-9a-f]{16}\Z")
 _AUTO_NAME_RE = re.compile(
     r"(?:"
-    r"arg\d+|var_[0-9a-f]+|__saved_[A-Za-z0-9_]+|__return_addr|cond:\d+|[ijk]|result"
+    r"arg(?:\d+|_[0-9a-f]+)|var_[0-9a-f]+|__saved_[A-Za-z0-9_]+|__return_addr|cond:\d+|[ijk]|result"
     r"|[re]?[abcd]x|[abcd][lh]|[re]?(?:si|di|bp|sp)l?|[re]ip|r(?:[89]|1[0-5])[dwb]?"
     r"|[xw](?:[12]?[0-9]|30)|[xw]zr|lr|fp|sp|pc|r[0-9]"
     r"|\$?(?:zero|at|v[01]|a[0-7]|t[0-9]|s[0-9]|s1[01]|k[01]|gp|ra|tp)"
@@ -136,7 +136,7 @@ def to_lower_snake(text: str) -> str:
 
 
 def is_auto_name(name: str, register_names: AbstractSet[str] = frozenset()) -> bool:
-    """True for a name Binary Ninja generates (``arg1``, ``var_18``, ``rax_1``, ``x8``, ``cond:0``).
+    """True for a name Binary Ninja generates (``arg1``, ``arg_8``, ``var_18``, ``rax_1``, ``x8``, ``cond:0``).
 
     ``register_names`` adds the register names of the function's architecture (a
     register name alone or with ``_N`` suffixes counts as automatic).

@@ -66,9 +66,10 @@ compared with, to help you pick the right one.
 
 In the other views of a function (disassembly, Medium Level IL, Pseudo C, linear), use
 Forge Enum for Variable...: it also takes the variable under the cursor when there is one.
-With the UI, the function's High Level IL (generated first when it does not exist yet)
-and the file's types are read in a background task that can be cancelled; the list of
-variables and the preview open once it has finished.
+With the UI, the function's High Level IL (generated first when it does not exist yet),
+the file's types and the constants the variable is compared with are read in a
+background task that can be cancelled; the list of variables opens while the task waits
+for your choice, and the preview once the task has finished.
 
 ## How the values are collected
 
@@ -149,8 +150,9 @@ Members are named after a prefix and their value:
 
 The prefix is the one you give (in the preview, or for every enumeration in the setting
 below), or is derived from the variable: a name you chose (`msgType`) gives `MSG_TYPE`;
-an automatic name (`arg2`, `var_1c`, `rax_1`, `x8`) is combined with the function name
-(`PARSE_PACKET_ARG2`). For C++ functions the unqualified, demangled name is used:
+an automatic name (`arg2`, `arg_8`, `var_1c`, `rax_1`, `x8`) is combined with the
+function name (`PARSE_PACKET_ARG2`, `PARSE_PACKET_ARG_8`). For C++ functions the
+unqualified, demangled name is used:
 `arg1` of `wil::details::HrToNtStatus` (or of its mangled symbol
 `?HrToNtStatus@details@wil@@YAJJ@Z`) gives `HR_TO_NT_STATUS_ARG1`. The enumeration is
 named the same way in lower case with a `_t` suffix (`msg_type_t`, `parse_packet_arg2_t`),
@@ -282,6 +284,7 @@ are fuzzed with fixed seeds.
 | Variable | Effect |
 | --- | --- |
 | `BN_API_PATH` | directory containing the `binaryninja` package for `tests/test_api_conformance.py` |
+| `ENUM_FORGE_PERF` | set to run the wall-clock budget assertions |
 
 ## License
 
