@@ -154,3 +154,23 @@ def test_user_names_survive_every_kind_of_collision():
     assert result.renamed == (("MSG_TYPE_0x5", "MSG_TYPE_0x5_3"), ("MSG_PING", "MSG_PING_2"))
     assert [m.name for m in result.skipped] == ["MSG_TYPE_0x10000"]
     assert (result.name, result.width, result.signed) == ("msg_type_t", 2, True)
+
+
+def test_existing_values_that_do_not_fit_the_width_are_never_masked():
+    existing = ExistingEnum("small", 1, False, (("MAX", 0xFF), ("PAST", None), ("BIG", 0x1234)))
+    result = merge_members(existing, proposed(("Z", 0), ("P", 0x34)))
+    assert [(m.name, m.value) for m in result.members[:3]] == [("MAX", 0xFF), ("PAST", 0x100), ("BIG", 0x1234)]
+    assert [(m.name, m.value) for m in result.unfit] == [("PAST", 0x100), ("BIG", 0x1234)]
+    # neither takes the slot of the value it would mask to: the real 0 and 0x34 are appended
+    assert [(m.name, m.value) for m in result.additions] == [("Z", 0), ("P", 0x34)] and result.kept == ()
+    signed = merge_members(ExistingEnum("s", 1, True, (("LOW", -0x81),)), proposed(("Q", 0x7F)))
+    assert signed.unfit[0].value == -0x81 and [m.value for m in signed.additions] == [0x7F]
+
+
+def test_an_implicit_value_past_64_bits_wraps_like_a_64_bit_counter():
+    existing = ExistingEnum("wide", 8, False, (("TOP", (1 << 64) - 1), ("NEXT", None)))
+    result = merge_members(existing, proposed(("Z", 0)))
+    assert [(m.name, m.value) for m in result.members] == [("TOP", (1 << 64) - 1), ("NEXT", 0)]
+    assert result.unfit == () and result.kept == (("NEXT", "Z"),)
+    narrow = merge_members(ExistingEnum("n", 1, False, (("TOP", (1 << 64) - 1), ("NEXT", None))), proposed(("A", 1)))
+    assert [m.name for m in narrow.unfit] == ["TOP"] and narrow.members[1].value == 0

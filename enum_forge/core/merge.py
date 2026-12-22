@@ -5,7 +5,9 @@ its members stay exactly as they are, including members whose names the user cho
 A proposed member whose value (as a bit pattern at the existing width) already has a
 member is dropped in favour of that member; the others are appended, renamed with a
 ``_2``, ``_3``, ... suffix when their name is taken.  Values that do not fit the
-existing width are skipped and reported.
+existing width are skipped and reported.  An existing member whose own value does not
+fit the existing width keeps that value as it is, matches no proposed value, and is
+reported in :attr:`MergeResult.unfit`.
 
 Binary Ninja reports members declared without a value (C's implicit numbering) with
 the value None; :func:`resolve_implicit_values` numbers them the way C does.
@@ -16,8 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import AbstractSet, Dict, List, Optional, Sequence, Tuple
 
-from .cluster import NATURAL_WIDTHS, normalize, to_signed, width_mask
-from .model import KINDS, MAX_NAME_LENGTH, EnumMember, is_int, is_name, is_value
+from .cluster import NATURAL_WIDTHS, normalize, to_signed
+from .model import KINDS, MAX_NAME_LENGTH, MAX_VALUE, EnumMember, is_int, is_name, is_value
 from .naming import unique_name
 
 __all__ = ("ExistingEnum", "MergeResult", "merge_members", "resolve_implicit_values")
@@ -84,6 +86,8 @@ class MergeResult:
     """Proposed members whose values do not fit the existing width."""
     renamed: Tuple[Tuple[str, str], ...] = ()
     """``(proposed name, name used)`` for additions whose name was taken."""
+    unfit: Tuple[EnumMember, ...] = ()
+    """Existing members whose own values do not fit the existing width (unchanged, matched with nothing)."""
 
 
 def _merge_kinds(a: Tuple[Tuple[str, int], ...], b: Tuple[Tuple[str, int], ...]) -> Tuple[Tuple[str, int], ...]:
@@ -104,15 +108,23 @@ def merge_members(
     """
     if not isinstance(existing, ExistingEnum):
         raise TypeError("existing must be an ExistingEnum")
-    mask = width_mask(existing.width)
     current: List[EnumMember] = []
     by_pattern: Dict[int, int] = {}
     used = set()
+    unfit: List[EnumMember] = []
     for name, value in resolve_implicit_values(existing.members):
-        pattern = value & mask
+        if not is_value(value):
+            value &= MAX_VALUE  # an implicit value past the 64-bit range wraps, as a 64-bit counter does
+        pattern = normalize(value, existing.width)
+        used.add(name)
+        if pattern is None:
+            # Never masked into another value: shown as it is and never matched with a proposal.
+            member = EnumMember(name, value, existing=True)
+            unfit.append(member)
+            current.append(member)
+            continue
         shown = to_signed(pattern, existing.width) if existing.signed else pattern
         by_pattern.setdefault(pattern, len(current))
-        used.add(name)
         current.append(EnumMember(name, shown, existing=True))
     kept: List[Tuple[str, str]] = []
     skipped: List[EnumMember] = []
@@ -147,4 +159,5 @@ def merge_members(
         tuple(kept),
         tuple(skipped),
         tuple(renamed),
+        tuple(unfit),
     )

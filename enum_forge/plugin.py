@@ -500,6 +500,8 @@ def _forge(session: adapter.ForgeSession) -> None:
     prefix = _setting_string(SETTING_PREFIX, "")
     include = _setting_bool(SETTING_ASSIGNMENTS, True)
     retype = _setting_bool(SETTING_RETYPE, True)
+    for note in session.truncation_notes():
+        adapter.log_warn(f"{session.info.name} in {session.function}: {note}")
     if _setting_bool(SETTING_PREVIEW, True) and _ui_enabled():
         decision = _review(session, prefix, include, retype)
         if decision is None:

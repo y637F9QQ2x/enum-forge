@@ -490,3 +490,53 @@ def test_decision_from_text_rejects_odd_defaults():
         decision_from_text("enum a { A };", fallback_name="x", width=True, signed=False)
     with pytest.raises(ParseError, match="default signedness"):
         decision_from_text("enum a { A };", fallback_name="x", width=4, signed=1)
+
+
+# ------------------------------------------------- truncation and unfit members
+
+
+def test_a_truncated_reading_prints_lower_bounds():
+    full = propose(SWITCH, OPTIONS)
+    assert not full.truncated
+    assert full.summary()[0] == "Evidence: 6 observations of 4 values (4 switch cases, 1 comparison, 1 assignment)."
+    partial = propose(SWITCH, OPTIONS, truncated=True)
+    assert partial.truncated
+    assert partial.summary()[0] == (
+        "Evidence: at least 6 observations of at least 4 values (4 switch cases, 1 comparison, 1 assignment)."
+    )
+    existing = ExistingEnum("sub_401000_arg1_t", 4, False, (("IDLE", 0),))
+    merged = propose(SWITCH, OPTIONS, enums={existing.name: existing}, truncated=True)
+    assert merged.merge is not None and merged.truncated and merged.summary()[0].startswith("Evidence: at least 6 ")
+    with pytest.raises(TypeError):
+        propose(SWITCH, OPTIONS, truncated=1)
+
+
+def test_summarize_ignored_marks_lower_bounds_when_the_list_was_cut():
+    ignored = [Ignored(1, "truncation"), Ignored(2, "truncation"), Ignored(3, "a")]
+    assert summarize_ignored(ignored, truncated=True) == ("truncation (at least x2)", "a (at least x1)")
+    assert summarize_ignored(ignored) == ("truncation (x2)", "a")
+
+
+def test_existing_members_that_do_not_fit_keep_their_values_and_block_nothing():
+    # 0xFF then an implicit 0x100 in a one-byte enumeration: 0x100 was masked to 0 and hid a real 0
+    existing = ExistingEnum("small_t", 1, False, (("MAX", 0xFF), ("PAST", None)))
+    observations = obs((0, KIND_CASE), (1, KIND_CASE), size=1)
+    proposal = propose(observations, ForgeOptions(var_name="v", enum_name="small_t"), enums={"small_t": existing})
+    decision = proposal.decision()
+    assert decision.members[:2] == (("MAX", 0xFF), ("PAST", 0x100))
+    assert [value for _, value in decision.additions] == [0, 1]
+    assert proposal.merge.kept == () and [m.name for m in proposal.merge.unfit] == ["PAST"]
+    assert (
+        "existing members whose values do not fit in 1 bytes are kept unchanged and matched with no observed value: "
+        "PAST = 0x100"
+    ) in proposal.notes()
+    assert "PAST = 0x100," in proposal.c_text()
+
+
+def test_an_unfit_existing_member_names_no_bit_of_a_combination():
+    # 0x101 in one byte would mask to bit 0; the combination must use the member that really is bit 0
+    existing = ExistingEnum("bits_t", 1, False, (("WIDE", 0x101),))
+    observations = obs((1, KIND_BIT_TEST), (2, KIND_BIT_TEST), (3, KIND_EQUAL), size=1)
+    proposal = propose(observations, ForgeOptions(var_name="b", enum_name="bits_t"), enums={"bits_t": existing})
+    texts = [note for note in proposal.notes() if note.startswith("combinations of flags")]
+    assert texts and "WIDE" not in texts[0] and "0x3 = B_FLAG_0 | B_FLAG_1" in texts[0]

@@ -11,13 +11,15 @@ from __future__ import annotations
 import random
 import string
 
+import pytest
+
 from enum_forge.core.cenum import parse_c_enum, render_c_enum
 from enum_forge.core.cluster import fits, normalize
 from enum_forge.core.errors import EnumForgeError, ParseError, PlanError
 from enum_forge.core.extract import collect_observations, line_candidates, rank_candidates
 from enum_forge.core.forge import KIND_CHOICES, ForgeOptions, plan_enum, propose
 from enum_forge.core.iltree import NodeInfo, TreeLimits, build_tree
-from enum_forge.core.merge import ExistingEnum, merge_members
+from enum_forge.core.merge import ExistingEnum, merge_members, resolve_implicit_values
 from enum_forge.core.model import KINDS, EnumMember, ILExpr, Observation, VarRef
 from enum_forge.core.naming import is_identifier
 
@@ -323,7 +325,7 @@ def test_fuzz_naming_of_hostile_names():
 def test_fuzz_merges_never_rename_existing_members():
     r = random.Random(SEED + 7)
     names = ("state_t", "Foo::Color", "ns::Kind", "plain")
-    merged = parsed = 0
+    merged = parsed = unfits = 0
     for _ in range(ITERATIONS):
         width = r.choice(WIDTHS)
         target = r.choice(names)
@@ -352,8 +354,21 @@ def test_fuzz_merges_never_rename_existing_members():
         assert kept == [name for name, _ in members]  # every existing name, in order, untouched
         added = [name for name, _ in decision.additions]
         assert not set(added) & set(kept) and len(set(added)) == len(added)
+        # (an implicit value past the 64-bit range wraps, as a 64-bit counter does)
+        resolved = [(name, value if value < 1 << 64 else value - (1 << 64)) for name, value in resolve_implicit_values(members)]
+        unfit = [(name, value) for name, value in resolved if normalize(value, width) is None]
+        # An implicit value past the width (0xFF then 0x100 in one byte) is never masked into another value.
+        assert [(m.name, m.value) for m in proposal.merge.unfit] == unfit
+        for (name, value), (shown_name, shown) in zip(resolved, decision.members[: len(members)]):
+            pattern = normalize(value, width)
+            assert shown_name == name and (shown == value if pattern is None else normalize(shown, width) == pattern)
         if all(is_identifier(name) for name, _ in members):
+            if unfit:
+                unfits += 1
+                with pytest.raises(ParseError):  # the preview shows the true value, which the width cannot hold
+                    parse_c_enum(proposal.c_text())
+                continue
             parsed += 1
             spec = parse_c_enum(proposal.c_text())
             assert spec.name == target and [name for name, _ in spec.members] == [name for name, _ in decision.members]
-    assert merged > 200 and parsed > 100  # the merge path is really exercised
+    assert merged > 200 and parsed > 100 and unfits > 0  # the merge path is really exercised

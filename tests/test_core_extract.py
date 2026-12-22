@@ -359,6 +359,11 @@ def test_collect_observations_ignored_list_is_bounded():
     root = block(*[and_(var(), const(0xFF)) for _ in range(5)], cmp_e(var(), const(1)))
     collection = collect_observations(root, X, max_observations=3)
     assert len(collection.ignored) == 3 and len(collection.observations) == 1
+    # the cap is recorded (the counts are lower bounds), not dropped silently;
+    # the observations themselves were all read
+    assert collection.ignored_truncated and not collection.truncated
+    exact = collect_observations(root, X, max_observations=5)
+    assert len(exact.ignored) == 5 and not exact.ignored_truncated
 
 
 def test_rank_candidates():

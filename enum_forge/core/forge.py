@@ -16,7 +16,7 @@ from typing import AbstractSet, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .cenum import evidence_notes, format_value, parse_c_enum, render_c_enum
 from .classify import FLAGS, SEQUENTIAL, Classification, classify, is_single_bit, is_union_of
-from .cluster import NATURAL_WIDTHS, Clustering, ValueCluster, cluster_observations, to_signed, width_mask
+from .cluster import NATURAL_WIDTHS, Clustering, ValueCluster, cluster_observations, normalize, to_signed, width_mask
 from .errors import ParseError, PlanError
 from .layout import Layout, choose_signedness, choose_width
 from .merge import ExistingEnum, MergeResult, merge_members
@@ -336,6 +336,8 @@ class Proposal:
     plan: EnumPlan
     merge: Optional[MergeResult] = None
     width_note: str = ""
+    truncated: bool = False
+    """The evidence was only partly read: the counts in :meth:`summary` are lower bounds."""
 
     @property
     def name(self) -> str:
@@ -383,6 +385,12 @@ class Proposal:
             if merge.skipped:
                 values = [format_value(member.value) for member in merge.skipped]
                 notes.append(f"left out because they do not fit in {merge.width} bytes: {_listed(values)}")
+            if merge.unfit:
+                texts = [f"{member.name} = {format_value(member.value)}" for member in merge.unfit]
+                notes.append(
+                    f"existing members whose values do not fit in {merge.width} bytes are kept unchanged "
+                    f"and matched with no observed value: {_listed(texts)}"
+                )
         if self.plan.dropped:
             values = sorted({format_value(item.value) for item in self.plan.dropped})
             notes.append(f"left out because they do not fit in {self.plan.width} bytes: {_listed(values)}")
@@ -394,11 +402,10 @@ class Proposal:
 
     def _combination_texts(self) -> List[str]:
         """``0x5 = FLAGS_FLAG_0 | FLAGS_FLAG_2``: in the final member names (after a merge), else the planned ones."""
-        mask = width_mask(self.width)
         final: Dict[int, str] = {}
         for member in self.members:
-            pattern = member.value & mask
-            if is_single_bit(pattern):
+            pattern = normalize(member.value, self.width)  # an existing member that does not fit names no bit
+            if pattern is not None and is_single_bit(pattern):
                 final.setdefault(pattern, member.name)
         texts = []
         for value, names in self.plan.combinations:
@@ -414,9 +421,10 @@ class Proposal:
         evidence = ", ".join(
             f"{count} {KIND_PLURALS[kind] if count != 1 else KIND_LABELS[kind]}" for kind, count in plan.kind_counts
         )
+        least = "at least " if self.truncated else ""
         lines = [
-            f"Evidence: {plan.observation_count} observation{'s' if plan.observation_count != 1 else ''} of "
-            f"{values} value{'s' if values != 1 else ''} ({evidence}).",
+            f"Evidence: {least}{plan.observation_count} observation{'s' if plan.observation_count != 1 else ''} of "
+            f"{least}{values} value{'s' if values != 1 else ''} ({evidence}).",
             f"Kind: {plan.kind} ({plan.classification.reason}).",
             f"Layout: {plan.width} byte{'s' if plan.width != 1 else ''}, {'signed' if plan.signed else 'unsigned'} "
             f"({plan.layout.width_reason}; {plan.layout.sign_reason}).",
@@ -447,6 +455,7 @@ def propose(
     *,
     enums: Optional[Mapping[str, ExistingEnum]] = None,
     other_types: AbstractSet[str] = frozenset(),
+    truncated: bool = False,
 ) -> Proposal:
     """Plan an enumeration and place it among the file's types.
 
@@ -454,8 +463,11 @@ def propose(
     merged into the one ``options.enum_name`` names exactly (a qualified name such as
     ``Foo::Color`` included, which a new enumeration could not be given), or else into
     the one its own name matches.  ``other_types`` are the names of existing types that
-    are not enumerations; a plan named like one of them is refused.
+    are not enumerations; a plan named like one of them is refused.  ``truncated``
+    says that ``observations`` were only partly read (see :attr:`Proposal.truncated`).
     """
+    if not isinstance(truncated, bool):
+        raise TypeError("truncated must be a bool")
     enums = enums or {}
     plan = plan_enum(observations, options)
     requested = options.enum_name.strip()
@@ -478,10 +490,10 @@ def propose(
         note = ""
         if options.var_width and existing.width != options.var_width:
             note = f"{existing.name} is {existing.width} bytes wide and the variable {options.var_width}"
-        return Proposal(plan, merge, note)
+        return Proposal(plan, merge, note, truncated)
     if plan.name in other_types:
         raise PlanError(f"a type named {plan.name} already exists and is not an enumeration; choose another name")
-    return Proposal(plan)
+    return Proposal(plan, truncated=truncated)
 
 
 def decision_from_text(
@@ -529,8 +541,14 @@ def decision_from_text(
     return Decision(mode, name, final_width, final_signed, pairs, pairs, tuple(notes), retype)
 
 
-def summarize_ignored(ignored: Sequence[Ignored], limit: int = _MAX_LISTED) -> Tuple[str, ...]:
-    """Distinct reasons constants were ignored, at most ``limit`` of them, most frequent first."""
+def summarize_ignored(
+    ignored: Sequence[Ignored], limit: int = _MAX_LISTED, *, truncated: bool = False
+) -> Tuple[str, ...]:
+    """Distinct reasons constants were ignored, at most ``limit`` of them, most frequent first.
+
+    ``truncated`` says that more constants were ignored than ``ignored`` holds: every
+    count is then a lower bound and is shown as ``(at least xN)``.
+    """
     if not is_int(limit) or limit < 0:
         raise ValueError("limit must be a non-negative integer")
     counts: Dict[str, int] = {}
@@ -539,4 +557,6 @@ def summarize_ignored(ignored: Sequence[Ignored], limit: int = _MAX_LISTED) -> T
             raise TypeError("ignored must be Ignored objects")
         counts[item.reason] = counts.get(item.reason, 0) + 1
     ordered = sorted(counts.items(), key=lambda entry: (-entry[1], entry[0]))
+    if truncated:
+        return tuple(f"{reason} (at least x{count})" for reason, count in ordered[:limit])
     return tuple(f"{reason} (x{count})" if count > 1 else reason for reason, count in ordered[:limit])

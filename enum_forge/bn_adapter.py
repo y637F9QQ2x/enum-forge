@@ -738,7 +738,13 @@ class ForgeSession:
         self, *, enum_name: str = "", prefix: str = "", kind: str = AUTO, include_assignments: bool = True
     ) -> Proposal:
         options = self.options(enum_name=enum_name, prefix=prefix, kind=kind, include_assignments=include_assignments)
-        return propose(self.collection.observations, options, enums=self.types.enums, other_types=self.types.other_types)
+        return propose(
+            self.collection.observations,
+            options,
+            enums=self.types.enums,
+            other_types=self.types.other_types,
+            truncated=self.tree_truncated or self.collection.truncated,
+        )
 
     def decision_from_text(self, text: str, *, fallback_name: str, width: int, signed: bool, retype: bool) -> Decision:
         return decision_from_text(
@@ -758,10 +764,18 @@ class ForgeSession:
         if self.collection.copies:
             count = len(self.collection.copies)
             notes.append(f"Copies followed: {count} other variable{'s' if count != 1 else ''}.")
-        for reason in summarize_ignored(self.collection.ignored):
+        for reason in summarize_ignored(self.collection.ignored, truncated=self.collection.ignored_truncated):
             notes.append(f"Ignored: {reason}.")
+        notes.extend(self.truncation_notes())
+        return tuple(notes)
+
+    def truncation_notes(self) -> Tuple[str, ...]:
+        """The lines of :meth:`context_notes` that say part of the data was not read (logged at warn level)."""
+        notes: List[str] = []
         if self.tree_truncated or self.collection.truncated:
             notes.append("Note: the function is very large; only part of it was read.")
+        if self.collection.ignored_truncated:
+            notes.append("Note: more constants were ignored than are listed; their counts are lower bounds.")
         if self.types.truncated:
             notes.append("Note: the file has very many types; only some were checked for name clashes.")
         return tuple(notes)

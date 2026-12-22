@@ -461,6 +461,8 @@ class Collection:
     unsigned_votes: int = 0
     ignored: Tuple[Ignored, ...] = ()
     truncated: bool = False
+    ignored_truncated: bool = False
+    """More constants were ignored than ``ignored`` holds (its counts are lower bounds)."""
 
     def kind_counts(self) -> Tuple[Tuple[str, int], ...]:
         """``(kind, count)`` for every kind observed, in :data:`~.model.KINDS` order."""
@@ -493,6 +495,7 @@ def collect_observations(
     references, truncated = aliases_of(root, target, follow_copies=follow_copies, should_stop=stop)
     observations: List[Observation] = []
     ignored: List[Ignored] = []
+    ignored_truncated = False
     signed = unsigned = 0
     for site in sites(root, should_stop=stop):
         if site.var not in references:
@@ -505,13 +508,17 @@ def collect_observations(
         elif site.ignored is not None:
             if len(ignored) < max_observations:
                 ignored.append(site.ignored)
+            else:
+                ignored_truncated = True
         elif site.hint == _HINT_SIGNED:
             signed += 1
         else:
             unsigned += 1
     copies = frozenset(ref.identity for ref in references) - {target}
     truncated = truncated or stop.stopped
-    return Collection(target, tuple(observations), copies, signed, unsigned, tuple(ignored), truncated)
+    return Collection(
+        target, tuple(observations), copies, signed, unsigned, tuple(ignored), truncated, ignored_truncated
+    )
 
 
 @dataclass(frozen=True)

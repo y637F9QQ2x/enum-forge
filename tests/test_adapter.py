@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 
 import binaryninja as bn
@@ -557,6 +558,24 @@ def test_session_notes_for_ignored_constants_and_truncation():
     truncated = adapter.ViewTypes({}, frozenset(), frozenset(), True)
     session.types = truncated
     assert session.context_notes()[-1].startswith("Note: the file has very many types")
+
+
+def test_session_truncation_notes_and_lower_bounds():
+    program = dispatch()
+    h = HLIL(program.func)
+    h.install(h.block(h.and_(h.var(program.cmd), h.const(0xFF)), h.cmp_e(h.var(program.cmd), h.const(1))))
+    session = adapter.start_session(program.bv, program.func, program.cmd, adapter.function_tree(program.func))
+    assert session.truncation_notes() == () and not session.propose().truncated
+    session.tree_truncated = True
+    assert session.truncation_notes() == ("Note: the function is very large; only part of it was read.",)
+    assert session.propose().summary()[0].startswith("Evidence: at least 1 observation of at least 1 value")
+    session.tree_truncated = False
+    session.collection = dataclasses.replace(session.collection, truncated=True, ignored_truncated=True)
+    session.types = adapter.ViewTypes({}, frozenset(), frozenset(), True)
+    notes = session.truncation_notes()
+    assert len(notes) == 3 and all(note in session.context_notes() for note in notes)
+    assert "more constants were ignored" in notes[1] and session.propose().truncated
+    assert "Ignored: 0xff is a truncation mask, not a bit test (at least x1)." in session.context_notes()
 
 
 def test_session_without_evidence():

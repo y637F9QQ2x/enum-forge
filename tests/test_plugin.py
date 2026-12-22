@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 import binaryninja as bn
 import binaryninjaui as ui
 import pytest
@@ -762,3 +764,39 @@ def test_result_descriptions():
     assert plugin._describe_result(adapter.ApplyResult("e", "append", 3, 1, False, "v")) == "added 1 member to e"
     assert plugin._describe_result(adapter.ApplyResult("e", "replace", 1, 1, True, "v")) == "redefined e with 1 member; v is now e"
     assert plugin._describe_result(adapter.ApplyResult("e", "create", 2, 2, False, "v")) == "created e with 2 members"
+
+
+# ------------------------------------------------------------- truncation
+
+
+def _truncated_evidence(monkeypatch):
+    collect = adapter.collect_observations
+
+    def cut(*args, **kwargs):
+        return dataclasses.replace(collect(*args, **kwargs), truncated=True)
+
+    monkeypatch.setattr(adapter, "collect_observations", cut)
+    read_types = adapter.view_types
+    monkeypatch.setattr(adapter, "view_types", lambda *a, **k: dataclasses.replace(read_types(*a, **k), truncated=True))
+
+
+def test_a_truncated_reading_is_logged_at_warn_level_with_the_preview(monkeypatch):
+    _truncated_evidence(monkeypatch)
+    program = dispatch()
+    bn.queue_answers("get_form_input", True)
+    plugin.forge_from_line(program.bv, program.statements[0])
+    assert bn.logs("warn", "arg1 in dispatch: Note: the function is very large; only part of it was read.")
+    assert bn.logs("warn", "arg1 in dispatch: Note: the file has very many types")
+    form_labels = labels(last_form())
+    assert "Note: the function is very large; only part of it was read." in form_labels  # still in the form
+    assert form_labels[1].startswith("Evidence: at least 6 observations of at least 6 values")
+
+
+def test_a_truncated_reading_is_logged_at_warn_level_without_the_preview(monkeypatch, settings):
+    settings.set_bool(plugin.SETTING_PREVIEW, False)
+    _truncated_evidence(monkeypatch)
+    program = dispatch()
+    plugin.forge_from_line(program.bv, program.statements[0])
+    assert not bn.forms
+    assert len(bn.logs("warn", "arg1 in dispatch: Note: the function is very large")) == 1
+    assert bn.logs("info", "arg1 in dispatch: Evidence: at least 6 observations of at least 6 values")
