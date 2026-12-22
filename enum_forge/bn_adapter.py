@@ -30,7 +30,15 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import binaryninja as bn
 
 from .core.errors import EnumForgeError
-from .core.extract import Candidate, Collection, collect_observations, line_candidates, rank_candidates
+from .core.extract import (
+    MAX_ALIASES,
+    MAX_OBSERVATIONS,
+    Candidate,
+    Collection,
+    collect_observations,
+    line_candidates,
+    rank_candidates,
+)
 from .core.forge import (
     AUTO,
     MODE_APPEND,
@@ -561,14 +569,25 @@ def _instruction_function(instr: Any) -> Any:
     return _safe(lambda: instr.function.source_function)
 
 
-def _candidate_label(var: Any, candidate: Optional[Candidate]) -> str:
+def _candidate_label(var: Any, candidate: Optional[Candidate], lower_bound: bool = False) -> str:
+    """``name (type): N values; kinds``; with ``lower_bound`` (part of the function was not read) ``at least N values``."""
     name = variable_name(var)
     type_text = _display(_safe(lambda: var.type), 64)
     head = f"{name} ({type_text})" if type_text else name
     if candidate is None:
         return head
-    values = f"{candidate.values} value{'s' if candidate.values != 1 else ''}"
+    least = "at least " if lower_bound else ""
+    values = f"{least}{candidate.values} value{'s' if candidate.values != 1 else ''}"
     return f"{head}: {values}; {describe_kinds(candidate.kinds)}"
+
+
+def _cap_choices(items: Sequence[Any], prompt: str) -> Tuple[List[Any], str]:
+    """The first :data:`MAX_CHOICES` of ``items`` and the prompt; a cut is logged at warn level and named in the prompt."""
+    total = len(items)
+    if total <= MAX_CHOICES:
+        return list(items), prompt
+    log_warn(f"{prompt} The list was cut: showing {MAX_CHOICES} of {total} variables.")
+    return list(items[:MAX_CHOICES]), f"{prompt} (showing {MAX_CHOICES} of {total})"
 
 
 @dataclass(frozen=True)
@@ -661,9 +680,9 @@ def line_target(
     if len(found) == 1:
         return func, found[0], tree
     ranks = {candidate.identity: candidate for candidate in rank_candidates(tree.root, should_stop=should_stop)}
-    found = found[:MAX_CHOICES]
-    labels = [_candidate_label(var, ranks.get(var_identity(var))) for var in found]
-    return func, _pick(found, labels, choose, "Forge an enumeration from which variable on this line?"), tree
+    found, prompt = _cap_choices(found, "Forge an enumeration from which variable on this line?")
+    labels = [_candidate_label(var, ranks.get(var_identity(var)), tree.truncated) for var in found]
+    return func, _pick(found, labels, choose, prompt), tree
 
 
 def function_target(
@@ -687,10 +706,10 @@ def function_target(
             f"no variable of {function_name(func)} is switched on, compared with, bit-tested against or assigned "
             "a constant"
         )
-    candidates = candidates[:MAX_CHOICES]
+    candidates, prompt = _cap_choices(candidates, f"Forge an enumeration from which variable of {function_name(func)}?")
     found = [by_identity[candidate.identity] for candidate in candidates]
-    labels = [_candidate_label(var, candidate) for var, candidate in zip(found, candidates)]
-    return _pick(found, labels, choose, f"Forge an enumeration from which variable of {function_name(func)}?"), tree
+    labels = [_candidate_label(var, candidate, tree.truncated) for var, candidate in zip(found, candidates)]
+    return _pick(found, labels, choose, prompt), tree
 
 
 # ----------------------------------------------------------------- session
@@ -772,8 +791,17 @@ class ForgeSession:
     def truncation_notes(self) -> Tuple[str, ...]:
         """The lines of :meth:`context_notes` that say part of the data was not read (logged at warn level)."""
         notes: List[str] = []
-        if self.tree_truncated or self.collection.truncated:
+        collection = self.collection
+        capped = collection.aliases_capped or collection.observations_capped
+        if self.tree_truncated or (collection.truncated and not capped):
             notes.append("Note: the function is very large; only part of it was read.")
+        if collection.aliases_capped:
+            notes.append(
+                f"Note: copies followed: at least {MAX_ALIASES}, the limit; "
+                "values reaching the variable through further copies were not read."
+            )
+        if collection.observations_capped:
+            notes.append(f"Note: observations: at least {MAX_OBSERVATIONS:,}, the limit; later ones were not read.")
         if self.collection.ignored_truncated:
             notes.append("Note: more constants were ignored than are listed; their counts are lower bounds.")
         if self.types.truncated:

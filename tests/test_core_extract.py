@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+from enum_forge.core import extract
 from enum_forge.core.extract import (
+    MAX_ALIASES,
     Collection,
     aliases_of,
     collect_observations,
@@ -17,7 +19,7 @@ from enum_forge.core.extract import (
     variables_in,
     walk,
 )
-from enum_forge.core.iltree import POLL_INTERVAL
+from enum_forge.core.iltree import POLL_INTERVAL, TreeLimits
 from enum_forge.core.model import (
     KIND_ASSIGN,
     KIND_BIT_CLEAR,
@@ -364,6 +366,50 @@ def test_collect_observations_ignored_list_is_bounded():
     assert collection.ignored_truncated and not collection.truncated
     exact = collect_observations(root, X, max_observations=5)
     assert len(exact.ignored) == 5 and not exact.ignored_truncated
+
+
+def test_collection_names_the_cap_that_was_reached():
+    root = block(and_(var(), const(0xFF)), cmp_e(var(), const(1)), cmp_e(var(), const(2)))
+    plain = collect_observations(root, X)
+    assert not plain.aliases_capped and not plain.observations_capped
+    limited = collect_observations(root, X, max_observations=1)
+    assert limited.truncated and limited.observations_capped and not limited.aliases_capped
+    # a long chain of copies in a small function: the alias limit, not the size, cuts it
+    chain = [var_init((1, 0, 100 + n), var((1, 0, 99 + n))) for n in range(1, MAX_ALIASES + 10)]
+    copied = block(var_init((1, 0, 100), var(X)), *chain, cmp_e(var(X), const(3)))
+    capped = collect_observations(copied, X)
+    assert capped.truncated and capped.aliases_capped and not capped.observations_capped
+    assert len(capped.copies) == MAX_ALIASES - 1
+    assert [o.value for o in capped.observations] == [3]
+    # a stop is not a cap, even when the stop also cut the copies short
+    slow = block(*comparisons(2 * POLL_INTERVAL, Z), *copied.every("body"))  # the stop is polled before the copies
+    stopped = collect_observations(slow, X, should_stop=lambda: True)
+    assert stopped.truncated and not stopped.aliases_capped and not stopped.observations_capped
+    unfollowed = collect_observations(copied, X, follow_copies=False)
+    assert not unfollowed.truncated and not unfollowed.aliases_capped
+
+
+def test_the_walk_cap_marks_the_collection_truncated(monkeypatch):
+    root = block(*comparisons(20, X))
+    nodes = len(list(walk(root)))
+    full = collect_observations(root, X)
+    assert not full.truncated and len(full.observations) == 20
+    monkeypatch.setattr(extract, "_MAX_WALK", nodes // 2)
+    assert len(list(walk(root))) == nodes // 2  # a bare walk just ends at the cap
+    cut = collect_observations(root, X)
+    assert cut.truncated and 0 < len(cut.observations) < 20
+    assert not cut.aliases_capped and not cut.observations_capped  # the generic "only part was read"
+    found, truncated = aliases_of(root, X)
+    assert truncated and found == frozenset({ref(X)})
+    monkeypatch.setattr(extract, "_MAX_WALK", nodes)
+    assert not collect_observations(root, X).truncated  # exactly at the cap: everything was read
+
+
+def test_the_walk_cap_covers_the_largest_tree_the_limits_allow():
+    assert extract._MAX_WALK >= TreeLimits.__dataclass_fields__["max_nodes"].default
+    with pytest.raises(ValueError):
+        TreeLimits(max_nodes=extract._MAX_WALK + 1)
+    TreeLimits(max_nodes=extract._MAX_WALK)
 
 
 def test_rank_candidates():

@@ -516,6 +516,43 @@ def test_function_target_without_candidates():
         adapter.function_target(program.func, never)
 
 
+def test_a_cut_variable_list_is_logged_and_named_in_the_prompt(monkeypatch):
+    program = dispatch()
+    full = Chooser(0)
+    adapter.function_target(program.func, full)
+    total = len(full.asked[0][1])
+    assert total > 1 and not bn.logs("warn", "The list was cut")
+    monkeypatch.setattr(adapter, "MAX_CHOICES", 1)
+    chooser = Chooser(0)
+    var, _ = adapter.function_target(program.func, chooser)
+    prompt, labels = chooser.asked[0]
+    assert prompt == f"Forge an enumeration from which variable of dispatch? (showing 1 of {total})"
+    assert labels == full.asked[0][1][:1] and var == program.cmd
+    assert bn.logs("warn", f"The list was cut: showing 1 of {total} variables.")
+    line = Chooser(0)
+    adapter.line_target(program.statements[2], line)  # two variables on the line
+    assert line.asked[0][0] == "Forge an enumeration from which variable on this line? (showing 1 of 2)"
+    assert len(line.asked[0][1]) == 1
+    assert len(bn.logs("warn", "The list was cut")) == 2
+
+
+def test_variable_list_counts_are_lower_bounds_when_the_function_was_cut(monkeypatch):
+    program = dispatch()
+    read = adapter.function_tree
+    monkeypatch.setattr(adapter, "function_tree", lambda *a, **kw: dataclasses.replace(read(*a, **kw), truncated=True))
+    chooser = Chooser(0)
+    _, tree = adapter.function_target(program.func, chooser)
+    assert tree.truncated
+    labels = chooser.asked[0][1]
+    assert labels and all(": at least " in label for label in labels)
+    line = Chooser(0)
+    adapter.line_target(program.statements[2], line)
+    assert line.asked[0][1] == ["rax_1 (int32_t): at least 1 value; comparison", "arg1 (uint32_t): at least 5 values; switch case x4, comparison"]
+    assert adapter._candidate_label(program.cmd, adapter.Candidate((1, 0, 1), 2, 1, ((KIND_EQUAL, 2),)), True) == (
+        "arg1 (uint32_t): at least 1 value; comparison x2"
+    )
+
+
 # ------------------------------------------------------------------ session
 
 
@@ -576,6 +613,44 @@ def test_session_truncation_notes_and_lower_bounds():
     assert len(notes) == 3 and all(note in session.context_notes() for note in notes)
     assert "more constants were ignored" in notes[1] and session.propose().truncated
     assert "Ignored: 0xff is a truncation mask, not a bit test (at least x1)." in session.context_notes()
+
+
+ALIAS_NOTE = (
+    "Note: copies followed: at least 256, the limit; values reaching the variable through further copies were not read."
+)
+OBSERVATION_NOTE = "Note: observations: at least 100,000, the limit; later ones were not read."
+LARGE_NOTE = "Note: the function is very large; only part of it was read."
+
+
+def test_session_truncation_notes_name_the_limit_that_was_reached():
+    program = dispatch()
+    h = HLIL(program.func)
+    h.install(h.block(h.cmp_e(h.var(program.cmd), h.const(1))))
+    session = adapter.start_session(program.bv, program.func, program.cmd, adapter.function_tree(program.func))
+    base = session.collection
+    session.collection = dataclasses.replace(base, truncated=True, aliases_capped=True)
+    assert session.truncation_notes() == (ALIAS_NOTE,)  # a small function: not "very large"
+    assert ALIAS_NOTE in session.context_notes() and session.propose().truncated
+    session.collection = dataclasses.replace(base, truncated=True, observations_capped=True)
+    assert session.truncation_notes() == (OBSERVATION_NOTE,)
+    session.collection = dataclasses.replace(base, truncated=True, aliases_capped=True, observations_capped=True)
+    assert session.truncation_notes() == (ALIAS_NOTE, OBSERVATION_NOTE)
+    session.tree_truncated = True  # a cut tree is still reported as such, beside the limits
+    assert session.truncation_notes() == (LARGE_NOTE, ALIAS_NOTE, OBSERVATION_NOTE)
+
+
+def test_a_long_copy_chain_is_reported_with_the_alias_limit():
+    program = dispatch()
+    h = HLIL(program.func)
+    links = [program.func.add_variable(f"copy{n}", bn.Type.int(4)) for n in range(adapter.MAX_ALIASES + 4)]
+    chain = [h.var_init(links[0], h.var(program.cmd))]
+    chain += [h.var_init(links[n], h.var(links[n - 1])) for n in range(1, len(links))]
+    h.install(h.block(*chain, h.cmp_e(h.var(program.cmd), h.const(7))))
+    tree = adapter.function_tree(program.func)
+    session = adapter.start_session(program.bv, program.func, program.cmd, tree)
+    assert not tree.truncated and session.collection.aliases_capped
+    assert session.truncation_notes() == (ALIAS_NOTE,)
+    assert LARGE_NOTE not in session.context_notes()
 
 
 def test_session_without_evidence():

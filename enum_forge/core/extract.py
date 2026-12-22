@@ -98,7 +98,11 @@ MAX_ALIASES = 256
 MAX_OBSERVATIONS = 100_000
 """Most observations collected for one variable."""
 _MAX_CAST_DEPTH = 32
-_MAX_WALK = 2_000_000
+_MAX_WALK = 10_000_000
+"""Most nodes one :func:`walk` visits: the largest tree :class:`~.iltree.TreeLimits` allows.
+
+A walk this cap ends early marks the :class:`_StopCheck` it was given as stopped, so the
+result of :func:`aliases_of` or :func:`collect_observations` is marked ``truncated``."""
 _HINT_SIGNED = "signed"
 _HINT_UNSIGNED = "unsigned"
 _ShouldStop = Optional[Callable[[], Any]]
@@ -192,13 +196,19 @@ def walk(
     With ``shallow`` the nested statements of control statements (bodies, branches and
     cases) are not entered: the walk covers one line.  ``should_stop`` (when given) is
     called after every :data:`~.iltree.POLL_INTERVAL` nodes; the walk ends as soon as
-    it returns True (or raises).
+    it returns True (or raises).  At most :data:`_MAX_WALK` nodes are visited; when that
+    cap ends the walk and ``should_stop`` is a :class:`_StopCheck`, it is marked stopped
+    so the caller's result says that part of ``root`` was not read.
     """
     if not isinstance(root, ILExpr):
         raise TypeError("root must be an ILExpr")
     stack: List[Tuple[ILExpr, Optional[int]]] = [(root, root.address)]
     count = 0
-    while stack and count < _MAX_WALK:
+    while stack:
+        if count >= _MAX_WALK:
+            if isinstance(should_stop, _StopCheck):
+                should_stop.stopped = True
+            return
         if should_stop is not None and count and count % POLL_INTERVAL == 0 and _stop_requested(should_stop):
             return
         node, inherited = stack.pop()
@@ -463,6 +473,10 @@ class Collection:
     truncated: bool = False
     ignored_truncated: bool = False
     """More constants were ignored than ``ignored`` holds (its counts are lower bounds)."""
+    aliases_capped: bool = False
+    """The copies followed reached :data:`MAX_ALIASES`; copies beyond it were not read (sets ``truncated``)."""
+    observations_capped: bool = False
+    """The observations reached ``max_observations``; later ones were not kept (sets ``truncated``)."""
 
     def kind_counts(self) -> Tuple[Tuple[str, int], ...]:
         """``(kind, count)`` for every kind observed, in :data:`~.model.KINDS` order."""
@@ -493,16 +507,19 @@ def collect_observations(
         return Collection(target, (), frozenset())
     stop = _StopCheck(should_stop)
     references, truncated = aliases_of(root, target, follow_copies=follow_copies, should_stop=stop)
+    # aliases_of is cut either by the alias limit or by a stop; only the limit fills it.
+    aliases_capped = truncated and not stop.stopped and len(references) >= MAX_ALIASES
     observations: List[Observation] = []
     ignored: List[Ignored] = []
     ignored_truncated = False
+    observations_capped = False
     signed = unsigned = 0
     for site in sites(root, should_stop=stop):
         if site.var not in references:
             continue
         if site.observation is not None:
             if len(observations) >= max_observations:
-                truncated = True
+                truncated = observations_capped = True
                 break
             observations.append(site.observation)
         elif site.ignored is not None:
@@ -517,7 +534,16 @@ def collect_observations(
     copies = frozenset(ref.identity for ref in references) - {target}
     truncated = truncated or stop.stopped
     return Collection(
-        target, tuple(observations), copies, signed, unsigned, tuple(ignored), truncated, ignored_truncated
+        target,
+        tuple(observations),
+        copies,
+        signed,
+        unsigned,
+        tuple(ignored),
+        truncated,
+        ignored_truncated,
+        aliases_capped,
+        observations_capped,
     )
 
 
