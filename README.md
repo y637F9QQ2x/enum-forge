@@ -228,9 +228,10 @@ without a preview.
 * Switches on expressions (`switch (x & 3)`, `switch (x - 1)`) and range checks are
   not read as values of `x`.
 * Members are generated from values; meaningful names are yours to give.
-* Work is capped so that a very large function cannot stall Binary Ninja. Each cap that
-  is reached is named in the preview and in the log, and counts then read "at least N":
-  * at most 250,000 IL nodes are read per function;
+* Work is capped so that a very large function cannot stall Binary Ninja. A cap that is
+  reached is noted in the preview and in the log, and counts then read "at least N":
+  * at most 250,000 IL nodes are read per function (reported as "the function is very
+    large; only part of it was read", without the number);
   * at most 256 copies (SSA versions or variables) of the variable are followed;
   * at most 100,000 observations are collected for one variable;
   * the variable list offers at most 256 variables (the prompt then says

@@ -325,7 +325,7 @@ def test_aliases_of_is_bounded():
     chain = [var_init((1, 0, 100 + n), var((1, 0, 99 + n))) for n in range(1, 20)]
     root = block(var_init((1, 0, 100), var(X)), *chain)
     found, truncated = aliases_of(root, X, limit=5)
-    assert truncated and len(found) == 5
+    assert truncated and len(found) == 1 + 5  # the target itself plus 5 copies
     found, truncated = aliases_of(root, X)
     assert not truncated and len(found) == 21
     assert aliases_of(root, X, follow_copies=False) == (frozenset({ref(X)}), False)
@@ -379,7 +379,7 @@ def test_collection_names_the_cap_that_was_reached():
     copied = block(var_init((1, 0, 100), var(X)), *chain, cmp_e(var(X), const(3)))
     capped = collect_observations(copied, X)
     assert capped.truncated and capped.aliases_capped and not capped.observations_capped
-    assert len(capped.copies) == MAX_ALIASES - 1
+    assert len(capped.copies) == MAX_ALIASES  # the limit counts copies, not the target
     assert [o.value for o in capped.observations] == [3]
     # a stop is not a cap, even when the stop also cut the copies short
     slow = block(*comparisons(2 * POLL_INTERVAL, Z), *copied.every("body"))  # the stop is polled before the copies
@@ -410,6 +410,36 @@ def test_the_walk_cap_covers_the_largest_tree_the_limits_allow():
     with pytest.raises(ValueError):
         TreeLimits(max_nodes=extract._MAX_WALK + 1)
     TreeLimits(max_nodes=extract._MAX_WALK)
+
+
+def test_a_walk_cap_inside_the_alias_search_is_not_reported_as_the_alias_limit(monkeypatch):
+    # MAX_ALIASES - 1 copies: every copy fits under the limit, so only the walk cap cuts the
+    # collection (in the comparisons after the copies); that is the generic "only part was read".
+    chain = [var_init((1, 0, 100 + n), var((1, 0, 99 + n))) for n in range(1, MAX_ALIASES - 1)]
+    copies = [var_init((1, 0, 100), var(X)), *chain]
+    root = block(*copies, *comparisons(20, X))
+    nodes = len(list(walk(root)))
+    full = collect_observations(root, X)
+    assert not full.truncated and len(full.copies) == MAX_ALIASES - 1 and len(full.observations) == 20
+    monkeypatch.setattr(extract, "_MAX_WALK", nodes - 30)  # the copies are read, the last comparisons are not
+    cut = collect_observations(root, X)
+    assert cut.truncated and len(cut.copies) == MAX_ALIASES - 1 and 0 < len(cut.observations) < 20
+    assert not cut.aliases_capped and not cut.observations_capped
+    found, truncated = aliases_of(root, X)
+    assert truncated and len(found) == MAX_ALIASES
+
+
+def test_the_alias_limit_counts_copies_not_the_versions_of_the_variable():
+    # 2 * MAX_ALIASES SSA versions of the target itself must not use up the limit on copies
+    versions = [cmp_e(var(X, version), const(1)) for version in range(2 * MAX_ALIASES)]
+    root = block(*versions, var_init(Y, var(X, 0)), cmp_e(var(Y), const(7)))
+    collection = collect_observations(root, X)
+    assert collection.copies == frozenset({Y}) and 7 in [o.value for o in collection.observations]
+    assert not collection.truncated and not collection.aliases_capped
+    found, truncated = aliases_of(root, X, limit=1)
+    assert not truncated and ref(Y) in found
+    found, truncated = aliases_of(root, X, limit=0)
+    assert truncated and ref(Y) not in found
 
 
 def test_rank_candidates():

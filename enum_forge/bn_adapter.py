@@ -782,7 +782,8 @@ class ForgeSession:
         notes: List[str] = []
         if self.collection.copies:
             count = len(self.collection.copies)
-            notes.append(f"Copies followed: {count} other variable{'s' if count != 1 else ''}.")
+            bound = "at least " if self.collection.aliases_capped else ""
+            notes.append(f"Copies followed: {bound}{count} other variable{'s' if count != 1 else ''}.")
         for reason in summarize_ignored(self.collection.ignored, truncated=self.collection.ignored_truncated):
             notes.append(f"Ignored: {reason}.")
         notes.extend(self.truncation_notes())

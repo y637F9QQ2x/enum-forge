@@ -425,35 +425,49 @@ def aliases_of(
 
     These are every reference with the target's identity (any SSA version) plus, with
     ``follow_copies``, everything connected to them by copies, found breadth-first.  At
-    most ``limit`` references are kept; ``truncated`` says whether the limit, or a
-    request to stop (see :func:`walk`), cut the search short.
+    most ``limit`` references are added through copies (the target's own references do
+    not count towards it); ``truncated`` says whether the limit, or a request to stop
+    (see :func:`walk`), cut the search short.
     """
     if not is_identity(target):
         raise ValueError("target must be a (source type, index, storage) triple of integers")
-    stop = _StopCheck(should_stop)
+    found, truncated, _ = _follow_aliases(root, target, follow_copies, limit, _StopCheck(should_stop))
+    return found, truncated
+
+
+def _follow_aliases(
+    root: ILExpr, target: VarIdentity, follow_copies: bool, limit: int, stop: _StopCheck
+) -> Tuple[frozenset, bool, bool]:
+    """``(references, truncated, limit_hit)`` for :func:`aliases_of`.
+
+    ``stop`` is used for every walk, so a walk cap or a request to stop marks it (and the
+    caller sees it); ``limit_hit`` is set only when ``limit`` cut the copies short.
+    """
     seeds = [ref for ref in variables_in(root, should_stop=stop) if ref.identity == target]
     seeds.append(VarRef(target))
     found: Dict[VarRef, None] = dict.fromkeys(seeds)
     if not follow_copies:
-        return frozenset(found), stop.stopped
+        return frozenset(found), stop.stopped, False
     graph: Dict[VarRef, List[VarRef]] = {}
     for dest, source in copy_edges(root, should_stop=stop):
         graph.setdefault(dest, []).append(source)
         graph.setdefault(source, []).append(dest)
     queue: Deque[VarRef] = deque(found)
-    truncated = stop.stopped
+    added = 0
+    limit_hit = False
     while queue:
         current = queue.popleft()
         for neighbour in graph.get(current, ()):
             if neighbour in found:
                 continue
-            if len(found) >= limit:
-                truncated = True
+            if added >= limit:
+                limit_hit = True
                 queue.clear()
                 break
             found[neighbour] = None
+            added += 1
             queue.append(neighbour)
-    return frozenset(found), truncated
+    return frozenset(found), limit_hit or stop.stopped, limit_hit
 
 
 # --------------------------------------------------------------- collection
@@ -506,9 +520,8 @@ def collect_observations(
     if root is None:
         return Collection(target, (), frozenset())
     stop = _StopCheck(should_stop)
-    references, truncated = aliases_of(root, target, follow_copies=follow_copies, should_stop=stop)
-    # aliases_of is cut either by the alias limit or by a stop; only the limit fills it.
-    aliases_capped = truncated and not stop.stopped and len(references) >= MAX_ALIASES
+    # The same stop for every walk: a walk cap or a stop in the alias search marks it too.
+    references, truncated, aliases_capped = _follow_aliases(root, target, follow_copies, MAX_ALIASES, stop)
     observations: List[Observation] = []
     ignored: List[Ignored] = []
     ignored_truncated = False

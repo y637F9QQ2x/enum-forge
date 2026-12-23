@@ -653,6 +653,21 @@ def test_a_long_copy_chain_is_reported_with_the_alias_limit():
     assert LARGE_NOTE not in session.context_notes()
 
 
+def test_the_copies_followed_line_is_a_lower_bound_at_the_alias_limit():
+    program = dispatch()
+    h = HLIL(program.func)
+    links = [program.func.add_variable(f"copy{n}", bn.Type.int(4)) for n in range(adapter.MAX_ALIASES + 4)]
+    chain = [h.var_init(links[0], h.var(program.cmd))]
+    chain += [h.var_init(links[n], h.var(links[n - 1])) for n in range(1, len(links))]
+    h.install(h.block(*chain, h.cmp_e(h.var(program.cmd), h.const(7))))
+    session = adapter.start_session(program.bv, program.func, program.cmd, adapter.function_tree(program.func))
+    # one unit in both lines: the limit is reached after MAX_ALIASES copied variables
+    assert len(session.collection.copies) == adapter.MAX_ALIASES
+    notes = session.context_notes()
+    assert notes[0] == f"Copies followed: at least {adapter.MAX_ALIASES} other variables."
+    assert ALIAS_NOTE in notes
+
+
 def test_session_without_evidence():
     program = dispatch()
     unused = program.func.add_variable("unused", bn.Type.int(4))
