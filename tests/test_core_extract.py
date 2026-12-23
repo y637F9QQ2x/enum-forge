@@ -405,6 +405,22 @@ def test_the_walk_cap_marks_the_collection_truncated(monkeypatch):
     assert not collect_observations(root, X).truncated  # exactly at the cap: everything was read
 
 
+def test_a_walk_cap_in_one_walk_does_not_cut_the_later_walks_short(monkeypatch):
+    # The alias search, the copy search and the site search each read up to their own cap;
+    # the cap of the first walk is not a request to stop the others.
+    root = block(*comparisons(1000, Z), var_init(Y, var(X)), cmp_e(var(Y), const(5000)), *comparisons(1000, X))
+    nodes = len(list(walk(root)))
+    monkeypatch.setattr(extract, "_MAX_WALK", nodes - 10)  # only the last comparisons are past the cap
+    cut = collect_observations(root, X)
+    assert cut.truncated and not cut.aliases_capped and not cut.observations_capped
+    assert cut.copies == frozenset({Y})  # the copy after the first poll interval is still found
+    values = [o.value for o in cut.observations]
+    assert 5000 in values
+    assert 1000 - 10 <= len(values) - 1 < 1000  # every comparison before the cap was read
+    found, truncated = aliases_of(root, X)
+    assert truncated and found == frozenset({ref(X), ref(Y)})
+
+
 def test_the_walk_cap_covers_the_largest_tree_the_limits_allow():
     assert extract._MAX_WALK >= TreeLimits.__dataclass_fields__["max_nodes"].default
     with pytest.raises(ValueError):

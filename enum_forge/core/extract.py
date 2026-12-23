@@ -101,8 +101,9 @@ _MAX_CAST_DEPTH = 32
 _MAX_WALK = 10_000_000
 """Most nodes one :func:`walk` visits: the largest tree :class:`~.iltree.TreeLimits` allows.
 
-A walk this cap ends early marks the :class:`_StopCheck` it was given as stopped, so the
-result of :func:`aliases_of` or :func:`collect_observations` is marked ``truncated``."""
+A walk this cap ends early marks the :class:`_StopCheck` it was given as capped (not as
+stopped, so later walks still read up to their own cap), and the result of
+:func:`aliases_of` or :func:`collect_observations` is marked ``truncated``."""
 _HINT_SIGNED = "signed"
 _HINT_UNSIGNED = "unsigned"
 _ShouldStop = Optional[Callable[[], Any]]
@@ -121,13 +122,23 @@ def _stop_requested(should_stop: Callable[[], Any]) -> bool:
 
 
 class _StopCheck:
-    """``should_stop`` for several walks in a row: remembers a request to stop, so every later walk ends too."""
+    """``should_stop`` for several walks in a row: remembers a request to stop, so every later walk ends too.
 
-    __slots__ = ("_should_stop", "stopped")
+    ``capped`` is set separately when :data:`_MAX_WALK` ended a walk: that is no request
+    to stop, so it does not end the later walks, but the result was still cut short.
+    """
+
+    __slots__ = ("_should_stop", "stopped", "capped")
 
     def __init__(self, should_stop: _ShouldStop) -> None:
         self._should_stop = should_stop
         self.stopped = False
+        self.capped = False
+
+    @property
+    def cut_short(self) -> bool:
+        """A request to stop or a walk cap ended at least one walk."""
+        return self.stopped or self.capped
 
     def __call__(self) -> bool:
         if not self.stopped and self._should_stop is not None:
@@ -197,7 +208,7 @@ def walk(
     cases) are not entered: the walk covers one line.  ``should_stop`` (when given) is
     called after every :data:`~.iltree.POLL_INTERVAL` nodes; the walk ends as soon as
     it returns True (or raises).  At most :data:`_MAX_WALK` nodes are visited; when that
-    cap ends the walk and ``should_stop`` is a :class:`_StopCheck`, it is marked stopped
+    cap ends the walk and ``should_stop`` is a :class:`_StopCheck`, it is marked capped
     so the caller's result says that part of ``root`` was not read.
     """
     if not isinstance(root, ILExpr):
@@ -207,7 +218,7 @@ def walk(
     while stack:
         if count >= _MAX_WALK:
             if isinstance(should_stop, _StopCheck):
-                should_stop.stopped = True
+                should_stop.capped = True
             return
         if should_stop is not None and count and count % POLL_INTERVAL == 0 and _stop_requested(should_stop):
             return
@@ -447,7 +458,7 @@ def _follow_aliases(
     seeds.append(VarRef(target))
     found: Dict[VarRef, None] = dict.fromkeys(seeds)
     if not follow_copies:
-        return frozenset(found), stop.stopped, False
+        return frozenset(found), stop.cut_short, False
     graph: Dict[VarRef, List[VarRef]] = {}
     for dest, source in copy_edges(root, should_stop=stop):
         graph.setdefault(dest, []).append(source)
@@ -467,7 +478,7 @@ def _follow_aliases(
             found[neighbour] = None
             added += 1
             queue.append(neighbour)
-    return frozenset(found), limit_hit or stop.stopped, limit_hit
+    return frozenset(found), limit_hit or stop.cut_short, limit_hit
 
 
 # --------------------------------------------------------------- collection
@@ -545,7 +556,7 @@ def collect_observations(
         else:
             unsigned += 1
     copies = frozenset(ref.identity for ref in references) - {target}
-    truncated = truncated or stop.stopped
+    truncated = truncated or stop.cut_short
     return Collection(
         target,
         tuple(observations),
