@@ -23,16 +23,9 @@ in a preview where you can rename everything, and on OK defines the type and giv
 `arg1`. The decompiler then shows `case DISPATCH_ARG1_0x5:` and you rename the members
 as you learn what they mean.
 
-## Why
-
-At the time of writing, Binary Ninja has no built-in command that turns the constants a
-variable is checked against into an enumeration: you read the `switch` and the
-comparisons, type the enumeration by hand and retype the variable. The idea of a
-"Create Enum From Variable" command comes from the Binary Ninja team, in the feature
-request
-[Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497).
-Enum Forge is one small, independent attempt at that workflow as an extension; see
-[Prior art](#prior-art) for the work it builds on.
+The command is modelled on the "Create Enum From Variable" suggestion in
+[Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497);
+[Prior art](#prior-art) lists it with the related IDA work.
 
 ## Installation
 
@@ -57,12 +50,11 @@ the command palette.
 | Forge Enum from Variable... | High Level IL (right-click a variable, or a `switch`, `case` or comparison line) | Forges an enumeration for the variable under the cursor; without one, for the variable the line is about. |
 | Forge Enum for Variable... | Any view of a function | Forges an enumeration for the variable under the cursor; without one, lists the function's variables, the ones compared with the most distinct constants first. |
 
-**Which variable.** With Binary Ninja's UI, the variable token under the cursor always
-wins. Otherwise Forge Enum from Variable uses the line: on a `switch` line its variable,
-on a `case` line the variable of the switch it belongs to, on any other line the
-variables compared or tested there, and failing that every variable the line uses. When
-a line names several variables, a list shows how many distinct constants each one is
-compared with, to help you pick the right one.
+With Binary Ninja's UI, the variable token under the cursor always wins. Otherwise Forge
+Enum from Variable uses the line: on a `switch` line its variable, on a `case` line the
+variable of the switch it belongs to, on any other line the variables compared or tested
+there, and failing that every variable the line uses. When a line names several
+variables, a list shows how many distinct constants each one is compared with.
 
 In the other views of a function (disassembly, Medium Level IL, Pseudo C, linear), use
 Forge Enum for Variable...: it also takes the variable under the cursor when there is one.
@@ -89,14 +81,14 @@ Enum Forge reads the function's High Level IL in SSA form and records, for the v
 
 Zero-extensions, sign-extensions and low-part casts around `x` or `K` are looked through.
 
-**Copies are followed** (setting below): `y = x`, `int32_t y = x` and phi functions
-connect SSA versions, and constants compared with a connected version count for `x`.
-Because this works on SSA versions, a copy that is later reused for something unrelated
-does not leak the constants of its later versions into the enumeration, unless a phi
-function joins them. Every version of the variable itself counts, together with the
+With `enum_forge.followCopies` on, copies are followed: `y = x`, `int32_t y = x` and phi
+functions connect SSA versions, and constants compared with a connected version count for
+`x`. Because this works on SSA versions, a copy that is later reused for something
+unrelated does not leak the constants of its later versions into the enumeration, unless
+a phi function joins them. Every version of the variable itself counts, together with the
 variables copied into or out of it.
 
-**Ignored on purpose**: truncation masks (`x & 0xff`, `x & 0xffff`, `x & 0xffffffff`,
+Some constants are ignored: truncation masks (`x & 0xff`, `x & 0xffff`, `x & 0xffffffff`,
 or a mask with every bit of the operand), `x & 0`, `x | 0` and `x | -1`, and bit indices
 outside the operand. The preview lists what was ignored and why. Relational comparisons
 (`x < 10`) add no values, but they vote on signedness.
@@ -163,12 +155,13 @@ enumeration in the file, gets the first free `_2`, `_3`, ... suffix.
 
 ## The preview
 
-The preview shows the variable, the evidence (`6 observations of 6 values: 4 switch
-cases, 2 comparisons`), the decisions and why they were made, followed by:
+The preview shows the variable, the evidence
+(`Evidence: 6 observations of 6 values (4 switch cases, 2 comparisons).`), the decisions
+and why they were made, followed by these controls:
 
-* **Enumeration name** and **Member prefix**;
-* **Kind**: detect automatically, sequential values or bit flags;
-* **Count constant assignments** and **Retype the variable as the enumeration**;
+* text fields for the enumeration name and the member prefix;
+* the kind: detect automatically, sequential values or bit flags;
+* the checkboxes "Count constant assignments" and "Retype the variable as the enumeration";
 * the C text of the proposed enumeration, with the evidence of every member as a comment.
 
 Changing an option and pressing OK shows the preview again with the new proposal, so
@@ -178,17 +171,16 @@ as written. The text may use `//` and `/* */` comments, implicit values, the und
 types `uint8_t` to `int64_t`, plain C types (`unsigned char`, `short`, `int`,
 `long long`) and `BYTE`, `WORD`, `DWORD`, `QWORD`, a qualified name after `enum`
 (`enum Foo::Color`), and values written as decimal, `0x`,
-`0b`, `0o` or C octal literals, earlier member names, parentheses and `| ^ & << >> + -
-* / % ~`. Text that cannot be read is shown again with the problem and its line;
-changing an option instead starts over from a fresh proposal.
+`0b`, `0o` or C octal literals, earlier member names, parentheses and
+`| ^ & << >> + - * / % ~`. Text that cannot be read is shown again with the problem and
+its line; changing an option instead starts over from a fresh proposal.
 
 ## Existing enumerations
 
 When the variable already has an enumeration type (directly, or through a typedef such as
 `FILE_INFORMATION_CLASS` for `enum _FILE_INFORMATION_CLASS`, in which case the variable
 keeps its typedef), the preview starts with that enumeration's name, and the observed
-values are **added to it**: every existing member
-keeps its name and value (the names you gave stay exactly as they are), values that
+values are added to it: every existing member keeps its name and value, values that
 already have a member are not added again, and new members are appended (with a suffix
 when their name is taken). The same happens when you type the name of an existing
 enumeration, including a namespaced one such as `Foo::Color` (C++ types imported from
@@ -227,9 +219,10 @@ without a preview.
   are not collected.
 * Switches on expressions (`switch (x & 3)`, `switch (x - 1)`) and range checks are
   not read as values of `x`.
-* Members are generated from values; meaningful names are yours to give.
-* Work is capped so that a very large function cannot stall Binary Ninja. A cap that is
-  reached is noted in the preview and in the log, and counts then read "at least N":
+* Member names encode only the value (`PREFIX_0x10`, `PREFIX_FLAG_4`); naming them is
+  manual.
+* Work is capped as listed below. A cap that is reached is noted in the preview and in
+  the log, and counts then read "at least N":
   * at most 250,000 IL nodes are read per function (reported as "the function is very
     large; only part of it was read", without the number);
   * at most 256 copies (SSA versions or variables) of the variable are followed;
