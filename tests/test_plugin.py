@@ -55,7 +55,7 @@ def edit(transform):
     return answer
 
 
-# ------------------------------------------------------------------ preview
+# preview
 
 
 def test_preview_then_apply_from_a_switch_line():
@@ -290,7 +290,7 @@ def test_merging_into_a_namespaced_enumeration_through_the_preview():
     assert len(program.bv.types) == 1 and bn.logs("info", "added 4 members to Foo::Color")
 
 
-# --------------------------------------------------------- without preview
+# without preview
 
 
 def test_without_the_preview_the_proposal_is_applied_and_logged(settings):
@@ -371,7 +371,7 @@ def test_headless_failures_are_logged_without_dialogs():
     assert bn.logs("warn", "Forge Enum for Variable: no variable of dispatch") and not bn.message_boxes
 
 
-# -------------------------------------------------------- function command
+# function command
 
 
 def test_function_command_uses_the_cursor_variable():
@@ -425,7 +425,7 @@ def test_the_cursor_of_another_view_is_ignored():
     assert str(program.cmd.type) == "enum dispatch_arg1_t"
 
 
-# ------------------------------------------------------- background HLIL
+# background HLIL
 
 
 GENERATING = "Enum Forge: generating the High Level IL of dispatch"
@@ -687,7 +687,7 @@ def test_main_thread_results_are_handed_back():
         plugin._on_main_thread(lambda: {}["missing"])
 
 
-# ------------------------------------------------------------------- errors
+# errors
 
 
 def test_lines_outside_functions_are_refused():
@@ -766,7 +766,7 @@ def test_result_descriptions():
     assert plugin._describe_result(adapter.ApplyResult("e", "create", 2, 2, False, "v")) == "created e with 2 members"
 
 
-# ------------------------------------------------------------- truncation
+# truncation
 
 
 def _truncated_evidence(monkeypatch):

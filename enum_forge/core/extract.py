@@ -110,7 +110,7 @@ _ShouldStop = Optional[Callable[[], Any]]
 """``should_stop()`` returns True once a walk should end (a cancelled task)."""
 
 
-# ------------------------------------------------------------------ helpers
+# helpers
 
 
 def _stop_requested(should_stop: Callable[[], Any]) -> bool:
@@ -232,7 +232,7 @@ def walk(
             stack.append((child, here))
 
 
-# -------------------------------------------------------------------- sites
+# sites
 
 
 @dataclass(frozen=True)
@@ -394,7 +394,7 @@ def sites(root: ILExpr, *, shallow: bool = False, should_stop: _ShouldStop = Non
         yield from _node_sites(node, address)
 
 
-# ------------------------------------------------------------------- copies
+# copies
 
 
 def copy_edges(root: ILExpr, *, should_stop: _ShouldStop = None) -> Iterator[Tuple[VarRef, VarRef]]:
@@ -481,7 +481,7 @@ def _follow_aliases(
     return frozenset(found), limit_hit or stop.cut_short, limit_hit
 
 
-# --------------------------------------------------------------- collection
+# collection
 
 
 @dataclass(frozen=True)

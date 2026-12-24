@@ -258,7 +258,7 @@ def test_enum_values_match_the_real_api(name):
     assert {key: member.value for key, member in enum_class.__members__.items()} == real
 
 
-# ------------------------------------------------------- HLIL operand roles
+# HLIL operand roles
 
 
 def _operation_classes() -> Dict[str, str]:
@@ -345,7 +345,7 @@ def test_variable_identity_comes_from_these_fields():
     assert _real_parameters("variable", "Variable.__init__") == ["func", "source_type", "index", "storage"]
 
 
-# ------------------------------------------------------------ plugin usage
+# plugin usage
 
 
 def _top_level_names() -> Set[str]:
@@ -491,7 +491,7 @@ def test_enumeration_members_are_converted_like_the_fake_does():
     assert "convert_integer" in source and "isDefault" in source
 
 
-# ----------------------------------------------------------------- binaryninjaui
+# binaryninjaui
 
 UI_NAMES = ["UIContext", "activeContext", "contentActionHandler", "actionContext", "binaryView", "localVarValid", "localVar", "mainWindow"]
 """Names ui_bridge.py uses from binaryninjaui (statusBar and showMessage are Qt methods)."""
@@ -559,7 +559,7 @@ def test_a_str_type_name_is_one_component():
     assert str(fake.QualifiedName(["Foo", "Color"])) == "Foo::Color"
 
 
-# ------------------------------------------------------------------ provenance
+# provenance
 
 MIN_COPIED_TEXT = 24
 """Shortest text (with at least one space) counted as copied when it appears verbatim in the real API."""

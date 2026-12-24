@@ -29,7 +29,7 @@ class Chooser:
         return self.answers.pop(0)
 
 
-# --------------------------------------------------------------- conversion
+# conversion
 
 
 def test_var_identity_and_refs():
@@ -159,7 +159,7 @@ def test_function_names():
     assert adapter.function_name(object()) == "the function"
 
 
-# ---------------------------------------------------------------- variables
+# variables
 
 
 def test_function_variables_are_unique():
@@ -236,7 +236,7 @@ def test_named_references_chain_and_cycles():
     assert adapter.variable_info(program.bv, program.func, program.count).enum_name == "found_t"
 
 
-# -------------------------------------------------------------------- types
+# types
 
 
 def test_existing_enum():
@@ -354,7 +354,7 @@ def test_view_types_stops_when_asked():
     assert adapter.view_types(program.bv, should_stop=broken).truncated  # a failing check counts as a stop
 
 
-# ------------------------------------------------------------------ targets
+# targets
 
 
 def test_line_target_uses_the_switch_variable():
@@ -553,7 +553,7 @@ def test_variable_list_counts_are_lower_bounds_when_the_function_was_cut(monkeyp
     )
 
 
-# ------------------------------------------------------------------ session
+# session
 
 
 def test_session_follows_copies():
@@ -736,7 +736,7 @@ def test_flags_session():
     assert [m.name for m in session.propose().members] == ["FLAGS_FLAG_0", "FLAGS_FLAG_2", "FLAGS_FLAG_4"]
 
 
-# -------------------------------------------------------------------- apply
+# apply
 
 
 def _session(program, var=None):
@@ -987,7 +987,7 @@ def test_dispatch_scenario_addresses():
     assert program.hlil.root.address == DISPATCH
 
 
-# ------------------------------------------------------ C++ names (mangled, qualified)
+# C++ names (mangled, qualified)
 
 
 def test_function_names_prefer_the_demangled_short_name():
@@ -1034,7 +1034,7 @@ def test_view_types_keep_the_original_qualified_names():
     assert types.type_name("Foo::Color") == bn.QualifiedName(COLOR_NAME)
     assert types.type_name("Foo::Color").name == COLOR_NAME
     assert types.type_name("new_t") == "new_t"
-    # Why the original name is kept: a str is ONE component and finds nothing.
+    # Why the original name is kept: a str is a single component and finds nothing.
     assert program.bv.get_type_by_name("Foo::Color") is None
     assert adapter.ViewTypes({}, frozenset(), frozenset()).type_name("x") == "x"
 

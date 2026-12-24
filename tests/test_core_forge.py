@@ -40,7 +40,7 @@ FLAG_USES = obs((1, KIND_BIT_TEST), (4, KIND_BIT_TEST), (0x10, KIND_BIT_SET), (0
 OPTIONS = ForgeOptions(var_name="arg1", function_name="sub_401000", var_width=4)
 
 
-# ------------------------------------------------------------------ options
+# options
 
 
 @pytest.mark.parametrize(
@@ -66,7 +66,7 @@ def test_option_validation(kwargs, error):
         ForgeOptions(**kwargs)
 
 
-# --------------------------------------------------------------------- plan
+# plan
 
 
 def test_sequential_plan_from_a_switch():
@@ -191,7 +191,7 @@ def test_plan_input_checks():
         plan_enum([(1, KIND_EQUAL)], OPTIONS)
 
 
-# ----------------------------------------------------------------- proposal
+# proposal
 
 
 def test_new_enumeration_proposal():
@@ -270,7 +270,7 @@ def test_proposals_refuse_other_types():
         propose(SWITCH, ForgeOptions(var_name="x", enum_name="HANDLE"), other_types=frozenset({"HANDLE"}))
 
 
-# ---------------------------------------------------------------- decisions
+# decisions
 
 
 def test_decision_validation():
@@ -323,7 +323,7 @@ def test_auto_kind_constant():
     assert AUTO == "auto"
 
 
-# ------------------------------------------------------- realistic evidence
+# realistic evidence
 
 
 FLAG_SET = (1, 2, 4, 8, 0x10)
@@ -415,7 +415,7 @@ def test_width_follows_the_variable_then_the_operands():
     assert [m.value for m in narrow.members] == [1] and [o.value for o in narrow.dropped] == [0x1FF]
 
 
-# ------------------------------------------------- qualified existing names
+# qualified existing names
 
 
 COLOR = ExistingEnum("Foo::Color", 4, False, (("RED", 0), ("GREEN", 1)))
@@ -492,7 +492,7 @@ def test_decision_from_text_rejects_odd_defaults():
         decision_from_text("enum a { A };", fallback_name="x", width=4, signed=1)
 
 
-# ------------------------------------------------- truncation and unfit members
+# truncation and unfit members
 
 
 def test_a_truncated_reading_prints_lower_bounds():

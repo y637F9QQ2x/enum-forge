@@ -121,7 +121,7 @@ SETTINGS: tuple = (
 _REGISTERED = False
 
 
-# ------------------------------------------------------------------- helpers
+# helpers
 
 
 def _ui_enabled() -> bool:
@@ -361,7 +361,7 @@ def _prepared(bv: Any, func: Any, var: Any, tree: Any, should_stop: StopCheck) -
     return _Reading(bv, func, var, tree, types, follow)
 
 
-# ------------------------------------------------------------------- preview
+# preview
 
 
 def _form_lines(session: adapter.ForgeSession, proposal: Proposal, note: str) -> list:
@@ -522,7 +522,7 @@ def _follow_copies() -> bool:
     return _setting_bool(SETTING_FOLLOW_COPIES, True)
 
 
-# ------------------------------------------------------------------ commands
+# commands
 
 
 @_command("Forge Enum from Variable")
@@ -550,7 +550,7 @@ def forge_for_function(bv: Any, func: Any) -> None:
     _run(func, "Forge Enum for Variable", prepare)
 
 
-# ------------------------------------------------------------------ validity
+# validity
 
 
 @_guard
@@ -563,7 +563,7 @@ def _valid_function(bv: Any, func: Any) -> bool:
     return bv is not None and func is not None and isinstance(getattr(func, "start", None), int)
 
 
-# -------------------------------------------------------------- registration
+# registration
 
 COMMANDS: tuple = (
     (

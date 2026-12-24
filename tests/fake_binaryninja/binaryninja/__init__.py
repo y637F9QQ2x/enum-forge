@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 FAKE = True
 
 
-# ---------------------------------------------------------------------- enums
+# enums
 
 
 class MessageBoxButtonSet(enum.IntEnum):
@@ -270,7 +270,7 @@ class HighLevelILOperation(enum.IntEnum):
     HLIL_ABS = 141
 
 
-# -------------------------------------------------------------------- logging
+# logging
 
 log_messages: List[Tuple[str, str, str]] = []
 """``(level, logger name, text)`` for every message logged."""
@@ -305,7 +305,7 @@ def logs(level: Optional[str] = None, contains: str = "") -> List[str]:
     return [text for lvl, _, text in log_messages if (level is None or lvl == level) and contains in text]
 
 
-# ----------------------------------------------------------- UI and threads
+# UI and threads
 
 _state: Dict[str, Any] = {"ui": True, "main_thread_error": None}
 main_thread_calls: List[Callable[[], Any]] = []
@@ -341,7 +341,7 @@ def is_main_thread() -> bool:
     return True
 
 
-# ------------------------------------------------------------- PluginCommand
+# PluginCommand
 
 
 class PluginCommand:
@@ -416,7 +416,7 @@ class PluginCommand:
         cls.registered.clear()
 
 
-# ------------------------------------------------------------------ Settings
+# Settings
 
 
 class Settings:
@@ -491,7 +491,7 @@ class Settings:
         cls.values.clear()
 
 
-# ----------------------------------------------------------- background tasks
+# background tasks
 
 
 class BackgroundTask:
@@ -537,7 +537,7 @@ class BackgroundTaskThread(BackgroundTask):
         pass
 
 
-# --------------------------------------------------------------- interaction
+# interaction
 
 _answers: Dict[str, List[Any]] = {}
 interaction_calls: List[Tuple[str, Tuple[Any, ...]]] = []
@@ -679,7 +679,7 @@ def get_form_input(fields: List[Any], title: str) -> bool:
     return True
 
 
-# ---------------------------------------------------------------------- types
+# types
 
 
 @dataclass(frozen=True)
@@ -919,7 +919,7 @@ class NamedTypeReferenceType(Type):
         return bv.get_type_by_name(self._name)
 
 
-# ------------------------------------------------------------------ variables
+# variables
 
 
 @dataclass(frozen=True, order=True)
@@ -993,7 +993,7 @@ class SSAVariable:
         return self.var.name
 
 
-# ------------------------------------------------------------- High Level IL
+# High Level IL
 
 
 class FakeHLILInstruction:
@@ -1087,7 +1087,7 @@ class FakeHLILFunction:
         return iter(self._statements)
 
 
-# ---------------------------------------------------------------- functions
+# functions
 
 
 class FakeSymbol:
@@ -1234,7 +1234,7 @@ class FakeFunction:
         return f"<func: {self.name}@{self.start:#x}>"
 
 
-# -------------------------------------------------------------- binary views
+# binary views
 
 
 class FakeFileMetadata:

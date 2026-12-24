@@ -2,7 +2,7 @@
 
 :func:`render_c_enum` writes the declaration shown in the preview::
 
-    /* Forged from arg1 in sub_401000: 5 switch cases, 2 comparisons */
+    /* Forged by Enum Forge from arg1 in sub_401000 */
     enum sub_401000_arg1_t : uint32_t
     {
         SUB_401000_ARG1_0x0 = 0x0,    /* switch case, comparison */
@@ -114,7 +114,7 @@ _TYPES: Mapping[Tuple[str, ...], Tuple[int, bool]] = MappingProxyType(
 )
 
 
-# ------------------------------------------------------------------ render
+# render
 
 
 def c_type_name(width: int, signed: bool) -> str:
@@ -175,7 +175,7 @@ def evidence_notes(members: Sequence[object]) -> Dict[str, str]:
     return notes
 
 
-# ------------------------------------------------------------------- parse
+# parse
 
 
 @dataclass(frozen=True)

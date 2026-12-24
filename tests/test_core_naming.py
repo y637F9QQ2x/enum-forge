@@ -194,7 +194,7 @@ def test_keywords_cover_c():
     assert {"int", "enum", "struct", "unsigned", "while", "_Bool"} <= C_KEYWORDS
 
 
-# ------------------------------------------------- signed names far from zero
+# signed names far from zero
 
 
 @pytest.mark.parametrize(
@@ -227,7 +227,7 @@ def test_member_suffix_masks_the_pattern_to_the_width():
         member_suffix(1, kind=FLAGS, width=3, signed=False)
 
 
-# -------------------------------------------------------------- function names
+# function names
 
 
 @pytest.mark.parametrize(
@@ -274,7 +274,7 @@ def test_derived_names_use_the_unqualified_function_name():
     assert derive_base("msgType", "?HrToNtStatus@details@wil@@YAJJ@Z") == "msgType"  # a chosen name stands alone
 
 
-# ------------------------------------------- linear-time word and suffix scans
+# linear-time word and suffix scans
 
 
 def _old_words(text):

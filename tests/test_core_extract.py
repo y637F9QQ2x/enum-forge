@@ -58,7 +58,7 @@ def observed(root, target=X, **kw):
     return [(o.value, o.kind) for o in collect_observations(root, target, **kw).observations]
 
 
-# ------------------------------------------------------------------ helpers
+# helpers
 
 
 def test_strip_casts_and_leaf_readers():
@@ -89,7 +89,7 @@ def test_walk_orders_and_inherits_addresses():
     assert shallow == ["IF", "CMP_E", "VAR", "CONST"]
 
 
-# ------------------------------------------------------- stopping (cancel)
+# stopping (cancel)
 
 
 def comparisons(count, target=X, start=0):
@@ -157,7 +157,7 @@ def test_rank_candidates_can_be_stopped():
     assert [candidate.identity for candidate in stopped] == [X] and stopped[0].values < POLL_INTERVAL
 
 
-# -------------------------------------------------------------------- sites
+# sites
 
 
 def test_switch_cases():
@@ -267,7 +267,7 @@ def test_sites_report_every_variable():
     assert [(site.var.identity, site.observation.value) for site in sites(root)] == [(Y, 1), (X, 2)]
 
 
-# ------------------------------------------------------------------- copies
+# copies
 
 
 def test_copy_edges():
@@ -341,7 +341,7 @@ def test_variables_in():
     assert variables_in(line, shallow=True) == (ref(Y, 1),)
 
 
-# --------------------------------------------------------------- collection
+# collection
 
 
 def test_collect_observations_details():
@@ -507,7 +507,7 @@ def test_observations_are_plain_values():
     assert VarRef(X) == ref()
 
 
-# ------------------------------------------- comparisons through truncations
+# comparisons through truncations
 
 
 @pytest.mark.parametrize(
@@ -548,7 +548,7 @@ def test_field_masks_still_name_patterns():
     assert sorted(observed(cmp_e(and_(var(), const(0x30)), const(0x10)))) == [(0x10, KIND_BIT_TEST), (0x30, KIND_BIT_TEST)]
 
 
-# ------------------------------------------------------------- input types
+# input types
 
 
 def test_entry_points_reject_what_is_not_a_tree():

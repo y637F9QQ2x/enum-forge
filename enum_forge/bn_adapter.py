@@ -174,7 +174,7 @@ def _display(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-# ------------------------------------------------------------- IL conversion
+# IL conversion
 
 
 def _is_il(value: Any) -> bool:
@@ -312,7 +312,7 @@ def function_tree(func: Any, hlil: Any = None, *, should_stop: StopCheck = None)
     raise ActionError(f"the High Level IL of {function_name(func)} cannot be read")
 
 
-# --------------------------------------------------------------- variables
+# variables
 
 
 def variable_name(var: Any) -> str:
@@ -439,7 +439,7 @@ def variable_info(bv: Any, func: Any, var: Any) -> VariableInfo:
     )
 
 
-# ------------------------------------------------------------ view's types
+# view's types
 
 
 def existing_enum(name: str, type_obj: Any) -> Optional[ExistingEnum]:
@@ -562,7 +562,7 @@ def view_types(bv: Any, limit: int = MAX_TYPES, should_stop: StopCheck = None) -
     return ViewTypes(enums, frozenset(others), frozenset(members), truncated, qualified)
 
 
-# ----------------------------------------------------------------- targets
+# targets
 
 
 def _instruction_function(instr: Any) -> Any:
@@ -712,7 +712,7 @@ def function_target(
     return _pick(found, labels, choose, prompt), tree
 
 
-# ----------------------------------------------------------------- session
+# session
 
 
 @dataclass
@@ -837,7 +837,7 @@ def start_session(
     return ForgeSession(bv, func, info, collection, types, name, tree.truncated)
 
 
-# ------------------------------------------------------------------- apply
+# apply
 
 
 @dataclass(frozen=True)
