@@ -23,9 +23,9 @@ in a preview where you can rename everything, and on OK defines the type and giv
 `arg1`. The decompiler then shows `case DISPATCH_ARG1_0x5:` and you rename the members
 as you learn what they mean.
 
-The command is modelled on the "Create Enum From Variable" suggestion in
-[Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497);
-[Prior art](#prior-art) lists it with the related IDA work.
+See [Prior art](#prior-art) for the feature request
+([Vector35/binaryninja-api#3497](https://github.com/Vector35/binaryninja-api/issues/3497))
+and related IDA work.
 
 ## Installation
 
@@ -159,9 +159,10 @@ The preview shows the variable, the evidence
 (`Evidence: 6 observations of 6 values (4 switch cases, 2 comparisons).`), the decisions
 and why they were made, followed by these controls:
 
-* text fields for the enumeration name and the member prefix;
-* the kind: detect automatically, sequential values or bit flags;
-* the checkboxes "Count constant assignments" and "Retype the variable as the enumeration";
+* the "Enumeration name" and "Member prefix" text fields;
+* "Kind": detect automatically, sequential values or bit flags;
+* the checkboxes "Count constant assignments" and "Retype arg1 as the enumeration" (with
+  the name of your variable);
 * the C text of the proposed enumeration, with the evidence of every member as a comment.
 
 Changing an option and pressing OK shows the preview again with the new proposal, so
