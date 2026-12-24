@@ -234,10 +234,10 @@ def test_default_layout_arguments_must_be_real_widths_and_bools():
 
 def test_any_whitespace_but_newlines_separates_tokens():
     # Text pasted into the preview may carry no-break or other Unicode spaces.
-    spec = parse_c_enum("enum e　{\tA = 1,\r\n B\x0b};")
+    spec = parse_c_enum("enum\u00a0e\u3000{\tA\u2009=\u00a01,\r\n B\x0b};")
     assert spec.members == (("A", 1), ("B", 2))
     with pytest.raises(ParseError) as caught:
-        parse_c_enum("enum e\n{ A,\n B = ?\n};")
+        parse_c_enum("enum e\n{\u00a0A,\n B = ?\n};")
     assert caught.value.line == 3  # only newlines count as line breaks
 
 
